@@ -3,24 +3,25 @@ local f=assert(io.open("nomo_obsidian.lua"))
 local source=f:read("*a")
 f:close()
 local State,T={},{}
-assert(load(source:match("(function State.ShopStatus.-\nend)"),"status","t",{State=State,pairs=pairs,type=type,tonumber=tonumber,table=table}))()
-local prefs={Eggs={enabled=true,selected={Rare=true}}}
-local sample={PetEggStock={Stocks={Rare={Stock=0}}}}
-assert(State.ShopStatus(prefs,sample)=="Waiting for restock")
-assert(State.ShopStatus(prefs,{})=="Stock unavailable")
+assert(load(source:match("(function State.ShopSnapshot.-)function State.BuildShopPreview"),"status","t",setmetatable({State=State},{__index=_G})))()
+local prefs={Eggs={enabled=true,selected={Rare=true}},Seeds={enabled=true,selected={Apple=true}}}
+local sample=State.ShopSnapshot({PetEggStock={Stocks={Rare={Stock=0}}},SeedStock={Stocks={Apple={Stock=5}}}})
+local rows=State.ShopLines({"Eggs","Seeds"},prefs,sample)
+assert(#rows==2 and rows[1]=="Eggs · Waiting for restock" and rows[2]=="Seeds · In stock · Apple ×5")
+assert(State.ShopStatus(prefs.Eggs,nil)=="Stock unavailable")
 prefs.Eggs.selected.Other=true
-assert(State.ShopStatus(prefs,sample)=="Partial stock data")
-sample.PetEggStock.Stocks.Rare.Stock=2
-assert(State.ShopStatus(prefs,sample)=="In stock · Rare ×2")
+assert(State.ShopStatus(prefs.Eggs,sample.Eggs)=="Partial stock data")
+sample.Eggs.Rare=2
+assert(State.ShopStatus(prefs.Eggs,sample.Eggs)=="In stock · Rare ×2")
 prefs.Eggs.enabled=false
-assert(State.ShopStatus(prefs,sample)=="Off")
+assert(State.ShopStatus(prefs.Eggs,sample.Eggs)=="Off")
 local body=assert(source:match("function State.BuildShopPreview%(%)%s*(.-)\nend\n\nState.BuildShopPreview"))
 local sec,actions,fields={}, {}, {}
 local multi
 local saved={rules={old={category="Event",event="Legacy",item="Pack",enabled=true}}}
 local writes=0
 local env=setmetatable({
-    State=State,T=T,
+    State=State,T=T,DataService={GetData=function() return {CosmeticStock={Items={{Name="Chair",Stock=0}}},EventShopStock={Winter={Stocks={Tree=2}}}} end},
     LocalPlayer={UserId=12},getConfigFolder=function() return "." end,
     joinConfigPath=function(_,p) return p end,
     readJson=function(path) assert(path=="shops_12.json") return saved end,
@@ -50,6 +51,14 @@ assert(multi.summary()=="2 / 7 selected")
 multi.save()
 actions.Shop("Seeds")
 assert(writes==1)
+actions.Shop("Cosmetics")
+assert(multi.summary()=="0 / 1 selected")
+actions.Shop("Winter")
+actions["Select all"]()
+assert(multi.has("Tree"))
+actions.Shop("Ghostly Gadgets")
+assert(multi.summary()=="No catalog")
+actions.Shop("Seeds")
 actions["Select all"]()
 assert(multi.summary()=="47 / 47 selected")
 actions.Clear()

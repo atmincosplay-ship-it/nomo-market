@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.16 SHOP STATUS"
+local VERSION = "V17.17 MULTI SHOP STATUS"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -8625,33 +8625,54 @@ State.RefreshFruitLog()
 State.SetBootStatus("webhook ui")
 -- NOMO shop planner. No network calls, timers or purchases.
 -- Read only explicit inventory amounts. Missing items may be unreported.
-function State.ShopStatus(pickers, snapshot, only)
-    local active, selected, missing, available = false, 0, 0, {}
-    local sources = {Eggs="PetEggStock",Seeds="SeedStock",Gear="GearStock",Cosmetics="CosmeticStock"}
-    for shop, pref in pairs(pickers) do
-        if (not only or shop==only) and pref.enabled then
-            active=true
-            local root = snapshot[sources[shop]] or (shop=="Eggs" and snapshot.EggStock)
-            if not sources[shop] and type(snapshot.EventShopStock)=="table" then
-                root=snapshot.EventShopStock[shop]
+function State.ShopSnapshot(raw)
+    local out={}
+    local function collect(shop,root)
+        if type(root)~="table" then return end
+        local rows=root.Stocks or root.Items or root
+        if type(rows)~="table" then return end
+        local items={}
+        for k,v in pairs(rows) do
+            local name,count=k,v
+            if type(v)=="table" then
+                name=v.ItemName or v.EggName or v.SeedName or v.Name or k
+                count=v.Stock or v.Amount or v.Quantity
             end
-            local items=type(root)=="table" and (root.Stocks or root.Items or root)
-            for name,on in pairs(pref.selected or {}) do
-                if on then
-                    selected=selected+1
-                    local value=type(items)=="table" and items[name]
-                    if type(value)=="table" then value=value.Stock or value.Amount end
-                    local count=tonumber(value)
-                    if not count or count<0 or count%1~=0 then
-                        missing=missing+1
-                    elseif count>0 then
-                        table.insert(available,name.." ×"..count)
-                    end
-                end
+            count=tonumber(count)
+            if type(name)=="string" and name~="" and count and count>=0 and count%1==0
+                and not name:find("[%c]") and #name<=100
+                and not (rows==root and (name=="LastRestock" or name=="NextRestock" or name=="Timestamp" or name=="RestockTime")) then
+                items[name]=count
+            end
+        end
+        if next(items) then out[shop]=items end
+    end
+    collect("Seeds",raw.SeedStock)
+    collect("Gear",raw.GearStock)
+    collect("Eggs",raw.PetEggStock or raw.EggStock)
+    collect("Cosmetics",raw.CosmeticStock or raw.CosmeticsStock or raw.CosmeticShopStock)
+    local events=raw.EventShopStock or raw.EventShopStocks
+    if type(events)=="table" then
+        for shop,root in pairs(events) do
+            if type(shop)=="string" and not out[shop] and #shop<=80 and not shop:find("[%c]") then
+                collect(shop,root)
             end
         end
     end
-    if not active then return "Off","Sub" end
+    return out
+end
+
+function State.ShopStatus(pref,items)
+    if not pref or not pref.enabled then return "Off","Sub" end
+    local selected,missing,available=0,0,{}
+    for name,on in pairs(pref.selected or {}) do
+        if on then
+            selected=selected+1
+            local count=items and items[name]
+            if count==nil then missing=missing+1
+            elseif count>0 then table.insert(available,name.." ×"..count) end
+        end
+    end
     if selected==0 then return "Select items","Yellow" end
     if #available>0 then
         table.sort(available)
@@ -8660,6 +8681,18 @@ function State.ShopStatus(pickers, snapshot, only)
     end
     if missing>0 then return missing==selected and "Stock unavailable" or "Partial stock data","Sub" end
     return "Waiting for restock","Yellow"
+end
+
+function State.ShopLines(shops,pickers,snapshot)
+    local rows={}
+    for _,name in ipairs(shops) do
+        local pref=pickers[name]
+        if pref and pref.enabled then
+            local label=State.ShopStatus(pref,snapshot[name])
+            table.insert(rows,name.." · "..label)
+        end
+    end
+    return rows
 end
 
 function State.BuildShopPreview()
@@ -8689,15 +8722,23 @@ function State.BuildShopPreview()
     local path=joinConfigPath(getConfigFolder(),"shops_"..tostring(LocalPlayer.UserId)..".json")
     local data,status=readJson(path)
     data.pickers=data.pickers or {}
+    local seen={}
     local function add(shop,name)
         if not catalog[shop] then
             table.insert(shops,shop)
             catalog[shop]={}
         end
-        for _,v in ipairs(catalog[shop]) do if v==name then return end end
+        if not seen[shop] then
+            seen[shop]={}
+            for _,v in ipairs(catalog[shop]) do seen[shop][v]=true end
+        end
+        if seen[shop][name] then return end
+        seen[shop][name]=true
         table.insert(catalog[shop],name)
+        return true
     end
     for shop,prefs in pairs(data.pickers) do
+        for name,on in pairs(prefs.selected or {}) do if on then add(shop,name) end end
         for name in pairs(prefs.custom or {}) do add(shop,name) end
     end
     -- Preserve V17.14 rules and import their selections once.
@@ -8716,7 +8757,7 @@ function State.BuildShopPreview()
     end
     local page=win:CreatePage("Shops")
     local sec=page:AddSection("Shopping • preview")
-    sec:AddLabel("Saved selections only. Prices are examples. No purchases.")
+    sec:AddLabel("Stock monitoring only. Example prices. No purchases.")
     local shop, prefs, picker, enable, guard, minimum, loading
     local message=sec:AddLabel("Choose a shop, then select items.")
     local line=sec:AddLabel("Shop off")
@@ -8731,20 +8772,30 @@ function State.BuildShopPreview()
         },win.Gui)
     end
     local lastRead, snapshot = -math.huge, {}
-    State.RefreshShopStatus=function()
-        local label,tone=State.ShopStatus(data.pickers,snapshot)
-        if label~="Off" and label~="Select items" and os.clock()-lastRead>=5 then
+    State.RefreshShopStatus=function(request)
+        local active=false
+        for _,p in pairs(data.pickers) do if p.enabled then active=true break end end
+        if (active or request) and os.clock()-lastRead>=5 then
             lastRead=os.clock()
             local ok,current=pcall(function() return DataService:GetData() end)
-            snapshot=ok and type(current)=="table" and current or {}
-            label,tone=State.ShopStatus(data.pickers,snapshot)
+            snapshot=State.ShopSnapshot(ok and type(current)=="table" and current or {})
+            local changed=false
+            for group,items in pairs(snapshot) do
+                for name in pairs(items) do
+                    if add(group,name) and group==shop then changed=true end
+                end
+            end
+            if changed and picker then picker:SetOptions(catalog[shop]) end
         end
         if hud then
-            hud.Visible=data.showShopStatus~=false and label~="Off"
-            hud.Text="Shops · "..label
-            hud.TextColor3=T[tone]
+            local rows=State.ShopLines(shops,data.pickers,snapshot)
+            hud.Visible=data.showShopStatus~=false and #rows>0
+            hud.Size=UDim2.new(0.78,0,0,18*#rows+6)
+            hud.Text=table.concat(rows,"\n")
+            hud.TextColor3=T.Text
         end
-        local detail,color=State.ShopStatus(data.pickers,snapshot,shop)
+        local detail,color=State.ShopStatus(prefs,snapshot[shop])
+        if #catalog[shop]==0 then detail="Catalog unavailable" end
         line:Set(shop.." · "..detail,T[color])
     end
     local function save()
@@ -8766,7 +8817,7 @@ function State.BuildShopPreview()
             minimum:Set(prefs.reserve or "0")
         end
         loading=false
-        State.RefreshShopStatus()
+        State.RefreshShopStatus(true)
     end
     switch("Eggs")
     sec:AddDropdown("Shop",shops,shop,switch)
@@ -8778,6 +8829,7 @@ function State.BuildShopPreview()
     end
     function multi.toggle(name) prefs.selected[name]=not multi.has(name) end
     function multi.summary()
+        if #catalog[shop]==0 then return "No catalog" end
         local n=0
         for _,name in ipairs(catalog[shop]) do if multi.has(name) then n=n+1 end end
         return n.." / "..#catalog[shop].." selected"
@@ -8790,7 +8842,8 @@ function State.BuildShopPreview()
     end
     sec:AddButton("Select all",function() bulk(true) end)
     sec:AddButton("Clear",function() bulk(false) end)
-    enable=sec:AddToggle("Enable shop",false,function(v) prefs.enabled=v save() end)
+    sec:AddButton("Refresh stock and items",function() lastRead=-math.huge State.RefreshShopStatus(true) end)
+    enable=sec:AddToggle("Monitor shop",false,function(v) prefs.enabled=v save() end)
     guard=sec:AddToggle("Balance guard",false,function(v)
         prefs.guard=v
         if minimum then minimum:SetVisible(v) end
