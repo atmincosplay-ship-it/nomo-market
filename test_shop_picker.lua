@@ -15,6 +15,7 @@ sample.Eggs.Rare=2
 assert(State.ShopStatus(prefs.Eggs,sample.Eggs)=="In stock · Rare ×2")
 prefs.Eggs.enabled=false
 assert(State.ShopStatus(prefs.Eggs,sample.Eggs)=="Off")
+State.BuildAscension=function() end
 local body=assert(source:match("function State.BuildShopPreview%(%)%s*(.-)\nend\n\nState.BuildShopPreview"))
 local sec,actions,fields={}, {}, {}
 local multi
@@ -87,3 +88,33 @@ assert(State.CurrencyRows({}):find("Garden Coins —"))
 assert(State.CurrencyRows({RebirthData={GardenCoins=75}}):find("Garden Coins 75"))
 assert(State.CurrencyRows({GardenCoinData={Balance=500}}):find("Garden Coins 500"))
 print("Currency checks passed")
+
+local ui={Enabled=false}
+local raw={GardenCoins=0,Sheckles=207000000000000}
+local minimized,opens=false,0
+local modules={FindFirstChild=function() return {} end}
+local envAsc=setmetatable({
+    State=State,LocalPlayer={FindFirstChildOfClass=function() return {FindFirstChild=function() return ui end} end},
+    ReplicatedStorage={FindFirstChild=function() return modules end},
+    DataService={GetData=function() return raw end},
+    win={SetMinimized=function(v) minimized=v end},
+    task={spawn=function(fn) fn() end},
+    require=function() return {Open=function(_,target) opens=opens+1 target.Enabled=true end} end
+},{__index=_G})
+State.Running=true
+assert(load(source:match("(function State.BuildAscension.-)function State.BuildShopPreview"),"asc","t",envAsc))()
+State.BuildAscension({AddSection=function() return sec end})
+assert(opens==0)
+actions["Open Garden Ascension"]()
+assert(ui.Enabled and minimized and opens==1 and raw.GardenCoins==0)
+local _,_,prior=State.CurrencyRows(raw)
+raw.GardenCoins=10
+raw.Sheckles=1000000000000
+local _,_,after=State.CurrencyRows(raw)
+assert(State.AscensionDelta(prior,after):find("+10",1,true))
+assert(State.AscensionDelta(prior,prior):find("No balance change"))
+assert(State.AscensionDelta({},after):find("incomplete"))
+ui=nil
+actions["Open Garden Ascension"]()
+assert(opens==1)
+print("Ascension window checks passed")

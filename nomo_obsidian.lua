@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.18 CURRENCY DISPLAY"
+local VERSION = "V17.19 ASCENSION TEST"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -6076,6 +6076,7 @@ function Library:CreateWindow(cfg)
 	return page
 	end
 
+    window.SetMinimized = setMinimized
     window.Gui = gui
 	return window
 end
@@ -8745,7 +8746,75 @@ function State.CurrencyRows(raw)
     table.sort(extra,function(a,b) return a.name<b.name end)
     local rows={}
     for _,entry in ipairs(extra) do rows[#rows+1]=entry.name.." "..fmt(entry.value) end
-    return table.concat(main,"   ·   "),rows
+    return table.concat(main,"   ·   "),rows,amounts
+end
+
+-- User-initiated only. Roblox owns eligibility, cooldown and confirmation.
+function State.AscensionDelta(before,after)
+    local coins, cash = "Garden Coins","Sheckles"
+    if not before[coins] or not after[coins] or not before[cash] or not after[cash] then
+        return "Balance data incomplete. Check the game."
+    end
+    local gain=after[coins]-before[coins]
+    local spent=before[cash]-after[cash]
+    if gain==0 and spent==0 then return "No balance change observed." end
+    return string.format("Garden Coins %+.0f   ·   Sheckles %+.0f",gain,-spent)
+end
+
+function State.BuildAscension(page)
+    local sec=page:AddSection("Garden Ascension")
+    sec:AddNote("Review the price and cooldown in the game. Only Confirm spends Sheckles.")
+    local status=sec:AddLabel("Checking for the game window…")
+    local delta=sec:AddLabel("No attempt recorded.")
+    local before,opening
+    local function window()
+        local pg=LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        return pg and pg:FindFirstChild("RebirthConfirmation")
+    end
+    local function balances()
+        local ok,raw=pcall(function() return DataService:GetData() end)
+        local _,_,values=State.CurrencyRows(ok and type(raw)=="table" and raw or {})
+        return values
+    end
+    local function check()
+        local ui=window()
+        status:Set(not ui and "Ascension window unavailable" or
+            (ui.Enabled and "Window enabled. Review in game." or "Window found. Eligibility unknown."))
+        if before then delta:Set(State.AscensionDelta(before,balances())) end
+    end
+    sec:AddButton("Open Garden Ascension",function()
+        if opening then return end
+        local ui=window()
+        if not ui then check() return end
+        opening=true
+        task.spawn(function()
+            local ok=pcall(function()
+                local start=balances()
+                if not ui.Enabled then
+                    local modules=ReplicatedStorage:FindFirstChild("Modules")
+                    local controller=modules and modules:FindFirstChild("GuiController")
+                    if not controller then return end
+                    local gui=require(controller)
+                    if not State.Running or window()~=ui then return end
+                    gui:Open(ui)
+                end
+                if ui.Enabled and State.Running then
+                    before=start
+                    delta:Set("Starting balances saved. Check after closing.")
+                    win.SetMinimized(true)
+                end
+            end)
+            opening=false
+            if not State.Running then return end
+            if not ok or not ui.Enabled then
+                status:Set("Could not open. Try again after loading.")
+            else
+                status:Set("Review the game's Confirm or Cancel options.")
+            end
+        end)
+    end)
+    sec:AddButton("Check balance changes",check)
+    check()
 end
 
 function State.BuildShopPreview()
@@ -8809,6 +8878,7 @@ function State.BuildShopPreview()
         data.pickerImported=true
     end
     local page=win:CreatePage("Shops")
+    State.BuildAscension(page)
     local sec=page:AddSection("Shopping • preview")
     sec:AddLabel("Stock monitoring only. Example prices. No purchases.")
     local shop, prefs, picker, enable, guard, minimum, loading
