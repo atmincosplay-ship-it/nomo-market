@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.13 MARKET SAFETY HOLES"
+local VERSION = "V17.14 SHOPS PREVIEW"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -8600,6 +8600,120 @@ end
 State.RefreshFruitLog()
 --// WEBHOOK PAGE
 State.SetBootStatus("webhook ui")
+-- NOMO shop planner. No network calls, timers or purchases.
+function State.BuildShopPreview()
+    local function amount(x)
+        x = tonumber(x)
+        if x and x >= 0 and x <= 9007199254740991 and x % 1 == 0 then return x end
+    end
+    local function plan(rule, quote)
+        if not rule or not rule.enabled then return 0, "Disabled" end
+        if not quote or not quote.available then return 0, "Unavailable" end
+        if rule.currency ~= quote.currency then return 0, "Currency mismatch" end
+        local price, stock = amount(quote.price), amount(quote.stock)
+        local balance, used = amount(quote.balance), amount(quote.used)
+        local limit, cap, reserve = amount(rule.limit), amount(rule.cap), amount(rule.reserve)
+        if not (price and stock and balance and used and limit and cap and reserve) or price == 0 then
+            return 0, "Check inputs"
+        end
+        if price > cap then return 0, "Above price cap" end
+        if stock == 0 then return 0, "Out of stock" end
+        if used >= limit then return 0, "Restock limit reached" end
+        local count = math.min(stock, limit-used, math.floor((balance-reserve)/price))
+        if count <= 0 then return 0, "Insufficient funds after reserve" end
+        return count, string.format("Cost %.0f %s", count*price, rule.currency)
+    end
+
+    local page = win:CreatePage("Shops")
+    local sec = page:AddSection("Shop rules")
+    sec:AddLabel("Preview only. No purchases or live stock updates.")
+    local path = joinConfigPath(getConfigFolder(), "shops_"..tostring(LocalPlayer.UserId)..".json")
+    local saved, status = readJson(path)
+    local rules = type(saved.rules)=="table" and saved.rules or {}
+    local category = "Event"
+    sec:AddDropdown("Shop", {"Event","Seeds","Gear","Eggs","Cosmetics"}, category, function(value) category=value end)
+    local event = sec:AddInput("Event shop name", "", nil)
+    local item = sec:AddInput("Item name", "", nil)
+    local currency = sec:AddInput("Currency", "", nil)
+    local limit = sec:AddInput("Limit per restock", "1", nil)
+    local cap = sec:AddInput("Max unit price", "", nil)
+    local reserve = sec:AddInput("Keep at least", "0", nil)
+    local function text(field)
+        return field:Get():match("^%s*(.-)%s*$")
+    end
+    local function selection()
+        local name = category=="Event" and text(event) or category
+        if name=="" or text(item)=="" then return end
+        return category.."/"..name.."/"..text(item)
+    end
+    local info = sec:AddLabel("Enter an item and save a rule.")
+    local list = sec:AddLabel("")
+    local names, index = {}, 1
+    local function show()
+        names = {}
+        for key in pairs(rules) do table.insert(names,key) end
+        table.sort(names)
+        if index>#names then index=1 end
+        local key=names[index]
+        list:Set(key and (index.."/"..#names.."  "..key) or "No saved items")
+    end
+    show()
+    sec:AddButton("Next saved item", function() index=index+1 show() end)
+    sec:AddButton("Load displayed item", function()
+        local r=rules[names[index]]
+        if not r then return end
+        if category~=r.category then info:Set("Select shop "..r.category.." first") return end
+        event:Set(r.event)
+        item:Set(r.item)
+        currency:Set(r.currency)
+        limit:Set(r.limit)
+        cap:Set(r.cap)
+        reserve:Set(r.reserve)
+        info:Set("Loaded. Save after editing.")
+    end)
+    local function update(remove)
+        local key=selection()
+        if not key then info:Set("Enter shop and item names") return end
+        if status=="corrupt" then info:Set("Settings unreadable. Save blocked.") return end
+        local previous=rules[key]
+        if remove then
+            if not previous then info:Set("No matching saved rule") return end
+            rules[key]=nil
+        else
+            local r={enabled=true,category=category,event=text(event),item=text(item),
+                currency=text(currency),limit=amount(text(limit)),cap=amount(text(cap)),reserve=amount(text(reserve))}
+            if r.currency=="" or not r.limit or r.limit<1 or not r.cap or r.cap<1 or not r.reserve then
+                info:Set("Set currency, positive limit and cap, and reserve") return
+            end
+            rules[key]=r
+        end
+        if not saveJson(path,{rules=rules},true) then
+            rules[key]=previous
+            info:Set("Save failed")
+            return
+        end
+        info:Set(remove and "Removed" or "Saved for this account")
+        show()
+    end
+    sec:AddButton("Save item",function() update(false) end)
+    sec:AddButton("Remove entered item",function() update(true) end)
+    local demo=page:AddSection("Manual quote • uses saved rule")
+    local stock=demo:AddInput("Stock", "", nil)
+    local price=demo:AddInput("Unit price", "", nil)
+    local balance=demo:AddInput("Currency balance", "", nil)
+    local used=demo:AddInput("Bought this restock", "0", nil)
+    local result=demo:AddLabel("Enter a quote and preview.")
+    demo:AddButton("Preview quantity", function()
+        local r=rules[selection()]
+        if not r then result:Set("Save the selected item first") return end
+        local n,why=plan(r,{available=true, currency=text(currency),price=text(price),
+            stock=text(stock),balance=text(balance),used=text(used)})
+        result:Set("Quantity "..n.."  |  "..why)
+    end)
+end
+
+State.BuildShopPreview()
+
 State.WebhookPage = win:CreatePage("Webhook")
 State.WebhookTopRow = State.WebhookPage:AddRow()
 State.WebhookSec = State.WebhookPage:AddSectionInRow(State.WebhookTopRow, "Delivery", 0.35)
