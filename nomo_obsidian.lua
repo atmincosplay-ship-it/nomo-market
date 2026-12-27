@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.17 MULTI SHOP STATUS"
+local VERSION = "V17.18 CURRENCY DISPLAY"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -8695,6 +8695,59 @@ function State.ShopLines(shops,pickers,snapshot)
     return rows
 end
 
+function State.CurrencyRows(raw)
+    local amounts, extra = {}, {}
+    local aliases = {
+        gardencoins="Garden Coins", gardencoin="Garden Coins",
+        ascensioncoins="Garden Coins", ascensioncoin="Garden Coins",
+        sheckles="Sheckles", sheckle="Sheckles", tokens="Tokens", tradetokens="Tokens",
+        tradingtokens="Tokens",
+    }
+    local function add(name,value,allowExtra)
+        if type(name)~="string" or #name>60 or name:find("[%c]") then return end
+        local key=name:lower():gsub("[%s_%-]","")
+        local label=aliases[key]
+        if not label and (not allowExtra or key=="" or key=="timestamp" or key=="lastupdate") then return end
+        if type(value)=="table" then value=value.Balance or value.Amount or value.Value or value.Count end
+        local n=tonumber(value)
+        if not n or n<0 or n~=n or n==math.huge or amounts[key] then return end
+        if label then
+            amounts[label]=amounts[label] or n
+        else
+            amounts[key]=n
+            extra[#extra+1]={name=name:gsub("_"," "):gsub("(%l)(%u)","%1 %2"),value=n}
+        end
+    end
+    if type(raw.TradeData)=="table" then add("Tokens",raw.TradeData.Tokens) end
+    add("Garden Coins",raw.GardenCoins or raw.GardenCoin)
+    add("Sheckles",raw.Sheckles or raw.ShecklesCount or raw.ShecklesBalance)
+    for _,field in ipairs({"GardenCoinData","RebirthData","AscensionData","CurrencyData","Currencies","EventCurrencies","SpecialCurrency","Wallet"}) do
+        local group=raw[field]
+        if type(group)=="table" then
+            if field=="GardenCoinData" then add("Garden Coins",group) end
+            for name,value in pairs(group) do
+                if type(name)=="number" and type(value)=="table" then name=value.CurrencyName or value.Name end
+                add(name,value,field=="Currencies" or field=="EventCurrencies" or field=="Wallet" or field=="SpecialCurrency" or field=="CurrencyData")
+            end
+        end
+    end
+    local function fmt(n)
+        if not n then return "—" end
+        local units={"","K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","Dc"}
+        local i=1
+        while n>=1000 and i<#units do n=n/1000 i=i+1 end
+        return (string.format("%.3f",n):gsub("0+$",""):gsub("%.$",""))..units[i]
+    end
+    local main={}
+    for _,name in ipairs({"Garden Coins","Sheckles","Tokens"}) do
+        main[#main+1]=name.." "..fmt(amounts[name])
+    end
+    table.sort(extra,function(a,b) return a.name<b.name end)
+    local rows={}
+    for _,entry in ipairs(extra) do rows[#rows+1]=entry.name.." "..fmt(entry.value) end
+    return table.concat(main,"   ·   "),rows
+end
+
 function State.BuildShopPreview()
     local catalog = {
         Eggs = {"Bug Egg", "Common Egg", "Jungle Egg", "Legendary Egg", "Mythical Egg", "Rare Egg", "Uncommon Egg"},
@@ -8771,14 +8824,25 @@ function State.BuildShopPreview()
             TextTruncate=Enum.TextTruncate.AtEnd, Text="", ZIndex=1,
         },win.Gui)
     end
+    local wallet=page:AddSection("Currencies")
+    local balances=wallet:AddLabel("Loading balances…")
+    if balances.Label then
+        balances.Label.TextTruncate=Enum.TextTruncate.None
+        balances.Label.TextWrapped=true
+        balances.Label.AutomaticSize=Enum.AutomaticSize.Y
+    end
+    local summary,extra=State.CurrencyRows({})
     local lastRead, snapshot = -math.huge, {}
     State.RefreshShopStatus=function(request)
         local active=false
         for _,p in pairs(data.pickers) do if p.enabled then active=true break end end
-        if (active or request) and os.clock()-lastRead>=5 then
+        if (active or request or data.showBalances~=false) and os.clock()-lastRead>=5 then
             lastRead=os.clock()
             local ok,current=pcall(function() return DataService:GetData() end)
-            snapshot=State.ShopSnapshot(ok and type(current)=="table" and current or {})
+            current=ok and type(current)=="table" and current or {}
+            summary,extra=State.CurrencyRows(current)
+            balances:Set(summary..(#extra>0 and "\n"..table.concat(extra,"\n") or ""))
+            snapshot=(active or request) and State.ShopSnapshot(current) or {}
             local changed=false
             for group,items in pairs(snapshot) do
                 for name in pairs(items) do
@@ -8788,8 +8852,9 @@ function State.BuildShopPreview()
             if changed and picker then picker:SetOptions(catalog[shop]) end
         end
         if hud then
-            local rows=State.ShopLines(shops,data.pickers,snapshot)
-            hud.Visible=data.showShopStatus~=false and #rows>0
+            local rows=data.showShopStatus~=false and State.ShopLines(shops,data.pickers,snapshot) or {}
+            if data.showBalances~=false then table.insert(rows,1,summary) end
+            hud.Visible=#rows>0
             hud.Size=UDim2.new(0.78,0,0,18*#rows+6)
             hud.Text=table.concat(rows,"\n")
             hud.TextColor3=T.Text
@@ -8819,6 +8884,8 @@ function State.BuildShopPreview()
         loading=false
         State.RefreshShopStatus(true)
     end
+    wallet:AddToggle("Show balances",data.showBalances~=false,function(v) data.showBalances=v save() end)
+    wallet:AddButton("Refresh balances",function() lastRead=-math.huge State.RefreshShopStatus(true) end)
     switch("Eggs")
     sec:AddDropdown("Shop",shops,shop,switch)
     local multi={save=save}
