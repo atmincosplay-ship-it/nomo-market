@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.14 SHOPS PREVIEW"
+local VERSION = "V17.15 SHOP PICKER"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -5669,7 +5669,8 @@ function Library:CreateWindow(cfg)
 						box.Text = focused and rawValue or displayValue(rawValue)
 					end,
 					Get = function() return rawValue end,
-					SetClearOnFocus = function(_, v) box.ClearTextOnFocus = v == true end,
+					SetVisible = function(_, v) row.Visible = v end,
+                    SetClearOnFocus = function(_, v) box.ClearTextOnFocus = v == true end,
 					SetDisplayTransform = function(_, fn)
 						displayTransform = fn
 						box.Text = focused and rawValue or displayValue(rawValue)
@@ -5683,7 +5684,7 @@ function Library:CreateWindow(cfg)
                 return sec:AddSearchDropdown(text, options or {}, default, cb)
             end
 
-            function sec:AddSearchDropdown(text, options, default, cb)
+            function sec:AddSearchDropdown(text, options, default, cb, multi)
                 options = options or {}
                 local current = default or options[1] or ""
 
@@ -5728,7 +5729,7 @@ function Library:CreateWindow(cfg)
                 local modal = make("Frame", {
                     AnchorPoint = Vector2.new(0.5, 0.5),
                     Position = UDim2.new(0.5, 0, 0.5, 0),
-                    Size = UDim2.fromOffset(470, 360),
+                    Size = multi and UDim2.fromOffset(math.min(470,windowW-32), math.min(360,windowH-12)) or UDim2.fromOffset(470, 360),
                     BackgroundColor3 = T.Card,
                     BorderSizePixel = 0,
                     ZIndex = 81,
@@ -5831,6 +5832,7 @@ function Library:CreateWindow(cfg)
                 end
 
                 local function refreshButton()
+                    if multi then openBtn.Text=multi.summary() return end
                     openBtn.Text = tostring(current ~= "" and current or "Select")
                     if current == "" then openBtn.TextColor3 = T.Sub else openBtn.TextColor3 = T.Text end
                 end
@@ -5842,7 +5844,7 @@ function Library:CreateWindow(cfg)
                         make("TextLabel", {
                             Size = UDim2.new(1, 0, 0, 28),
                             BackgroundTransparency = 1,
-                            Text = "No match",
+                            Text = multi and #options==0 and "Add names in Missing items below" or "No match",
                             TextColor3 = T.Sub,
                             Font = Enum.Font.Gotham,
                             TextSize = 12,
@@ -5851,7 +5853,7 @@ function Library:CreateWindow(cfg)
                         return
                     end
 
-                    local maxRows = math.max(20, toInt(CFG.UI.MaxDropdownRows) or 80)
+                    local maxRows = multi and #vals or math.max(20, toInt(CFG.UI.MaxDropdownRows) or 80)
                     for i, name in ipairs(vals) do
                         if i > maxRows then
                             make("TextLabel", {
@@ -5867,11 +5869,11 @@ function Library:CreateWindow(cfg)
                             break
                         end
 
-                        local selected = (tostring(name) == tostring(current))
+                        local selected = multi and multi.has(name) or (not multi and tostring(name) == tostring(current))
                         local b = make("TextButton", {
                             Size = UDim2.new(1, 0, 0, 28),
                             BackgroundColor3 = selected and T.AccentSoft or T.Card2,
-                            Text = tostring(name),
+                            Text = multi and multi.label(name) or tostring(name),
                             TextColor3 = selected and T.Accent or T.Text,
                             Font = Enum.Font.Gotham,
                             TextSize = 12,
@@ -5883,6 +5885,14 @@ function Library:CreateWindow(cfg)
                         corner(b, 6)
                         pad(b, 0, 0, 10, 10)
                         b.Activated:Connect(function()
+                            if multi then
+                                multi.toggle(name)
+                                b.Text = multi.label(name)
+                                b.BackgroundColor3 = multi.has(name) and T.AccentSoft or T.Card2
+                                b.TextColor3 = multi.has(name) and T.Accent or T.Text
+                                refreshButton()
+                                return
+                            end
                             current = tostring(name)
                             refreshButton()
                             if cb then cb(current) end
@@ -5896,12 +5906,14 @@ function Library:CreateWindow(cfg)
                     if State.DisableAutoLocalize then State.DisableAutoLocalize(overlay) end
                     searchBox.Text = ""
                     rebuildList()
+                    if multi then return end
                     task.defer(function()
                         pcall(function() searchBox:CaptureFocus() end)
                     end)
                 end)
 
                 doneBtn.Activated:Connect(function()
+                    if multi then multi.save() end
                     overlay.Visible = false
                 end)
 
@@ -5910,6 +5922,7 @@ function Library:CreateWindow(cfg)
                         local pos = UserInputService:GetMouseLocation()
                         local mpos, msize = modal.AbsolutePosition, modal.AbsoluteSize
                         if pos.X < mpos.X or pos.X > mpos.X + msize.X or pos.Y < mpos.Y or pos.Y > mpos.Y + msize.Y then
+                            if multi then multi.save() end
                             overlay.Visible = false
                         end
                     end
@@ -5924,7 +5937,7 @@ function Library:CreateWindow(cfg)
                 return {
                     Get = function() return current end,
                     Set = function(_, v) current = tostring(v or ""); refreshButton() end,
-                    SetOptions = function(_, opts) options = opts or {}; if overlay.Visible then rebuildList() end end,
+                    SetOptions = function(_, opts) options = opts or {}; refreshButton(); if overlay.Visible then rebuildList() end end,
                     Open = function() overlay.Visible = true; if State.DisableAutoLocalize then State.DisableAutoLocalize(overlay) end; searchBox.Text = ""; rebuildList() end,
                 }
             end
@@ -7862,6 +7875,11 @@ State.FindIndexSellerForItem = function(itemType, itemName, bypassCooldown)
         return findSellers:InvokeServer(itemType, defaultData)
     end)
     if not ok then
+        if tostring(hasSeller):lower():find("not yieldable",1,true) then
+            State.SellerYieldPause=os.clock()+60
+            State.FindSellerLog("Find Seller paused 60s", "thread is not yieldable")
+            return false
+        end
         State.FindSellerLog("Find Seller error", tostring(hasSeller))
         return false
     end
@@ -7917,6 +7935,7 @@ State.FindIndexSellerForPet = function(petName, bypassCooldown)
 end
 
 State.FindSellerHopWatchlist = function()
+    if os.clock() < (State.SellerYieldPause or 0) then return false end
     if State.FindSellerLoopRunning then
         State.FindSellerLog("Find Seller already running")
         return false
@@ -7952,6 +7971,7 @@ State.FindSellerHopWatchlist = function()
                         State.FindSellerLoopRunning = false
                         return
                     end
+                    if os.clock() < (State.SellerYieldPause or 0) then return end
                     task.wait(0.6)
                 end
 
@@ -7983,6 +8003,7 @@ State.FindSellerHopWatchlist = function()
                         State.FindSellerLoopRunning = false
                         return
                     end
+                    if os.clock() < (State.SellerYieldPause or 0) then return end
                     task.wait(0.6)
                 end
                 if pass < fallbackPasses then
@@ -8053,6 +8074,7 @@ State.MaybeLowPlayerIndexHop = function(now)
         return
     end
 
+    if os.clock() < (State.SellerYieldPause or 0) then return end
     log("Low player server", tostring(count) .. "/" .. tostring(Players.MaxPlayers or "?"), "index hop")
     local started = State.FindSellerHopWatchlist()
     if started then
@@ -8602,113 +8624,130 @@ State.RefreshFruitLog()
 State.SetBootStatus("webhook ui")
 -- NOMO shop planner. No network calls, timers or purchases.
 function State.BuildShopPreview()
-    local function amount(x)
-        x = tonumber(x)
-        if x and x >= 0 and x <= 9007199254740991 and x % 1 == 0 then return x end
-    end
-    local function plan(rule, quote)
-        if not rule or not rule.enabled then return 0, "Disabled" end
-        if not quote or not quote.available then return 0, "Unavailable" end
-        if rule.currency ~= quote.currency then return 0, "Currency mismatch" end
-        local price, stock = amount(quote.price), amount(quote.stock)
-        local balance, used = amount(quote.balance), amount(quote.used)
-        local limit, cap, reserve = amount(rule.limit), amount(rule.cap), amount(rule.reserve)
-        if not (price and stock and balance and used and limit and cap and reserve) or price == 0 then
-            return 0, "Check inputs"
+    local catalog = {
+        Eggs = {"Bug Egg", "Common Egg", "Jungle Egg", "Legendary Egg", "Mythical Egg", "Rare Egg", "Uncommon Egg"},
+        Gear = {"Advanced Sprinkler", "Basic Sprinkler", "Cleaning Spray", "Cleansing Pet Shard", "Favorite Tool", "Godly Sprinkler", "Grandmaster Sprinkler", "Harvest Tool", "Levelup Lollipop", "Magnifying Glass", "Master Sprinkler", "Medium Toy", "Medium Treat", "Pet Lead", "Pet Name Reroller", "Recall Wrench", "Trading Ticket", "Trowel", "Watering Can"},
+        Seeds = {"Alien Apple", "Apple", "Avocado", "Bamboo", "Banana", "Beanstalk", "Bell Pepper", "Blueberry", "Burning Bud", "Buttercup", "Cacao", "Cactus", "Carrot", "Cauliflower", "Coconut", "Corn", "Crimson Thorn", "Daffodil", "Dragon Fruit", "Elder Strawberry", "Ember Lily", "Feijoa", "Firefly Spiral", "Giant Pinecone", "Grape", "Green Apple", "Kiwi", "Loquat", "Mango", "Mushroom", "Octobloom", "Orange Tulip", "Pepper", "Peppermint Delight", "Pineapple", "Pitcher Plant", "Prickly Pear", "Pumpkin", "Rafflesia", "Romanesco", "Slushy Snowdrop", "Strawberry", "Sugar Apple", "Sunflower", "Tomato", "Watermelon", "Zebrazinkle"},
+        Cosmetics = {},
+        ["Royal Jelly Shop"] = {}, ["Ghostly Gadgets"] = {},
+        ["Fall Market Shop"] = {}, ["Christmas Shop"] = {},
+    }
+    local details = {
+        Eggs = {
+            ["Common Egg"]="Common · 50K", ["Uncommon Egg"]="Uncommon · 150K",
+            ["Rare Egg"]="Rare · 600K", ["Legendary Egg"]="Legendary · 3M",
+            ["Mythical Egg"]="Mythical · 8M", ["Bug Egg"]="Divine · 50M",
+            ["Jungle Egg"]="Divine · 60M",
+        },
+        Seeds = {
+            ["Alien Apple"]="Transcendent · 1Qa", ["Crimson Thorn"]="Transcendent · 10T",
+            Octobloom="Transcendent · 500T", ["Peppermint Delight"]="Transcendent · 5T",
+            ["Slushy Snowdrop"]="Transcendent · 10T", Zebrazinkle="Transcendent · 200T",
+            Beanstalk="Prismatic · 10M",
+        }
+    }
+    local shops={"Eggs","Seeds","Gear","Cosmetics","Royal Jelly Shop","Ghostly Gadgets","Fall Market Shop","Christmas Shop"}
+    local path=joinConfigPath(getConfigFolder(),"shops_"..tostring(LocalPlayer.UserId)..".json")
+    local data,status=readJson(path)
+    data.pickers=data.pickers or {}
+    local function add(shop,name)
+        if not catalog[shop] then
+            table.insert(shops,shop)
+            catalog[shop]={}
         end
-        if price > cap then return 0, "Above price cap" end
-        if stock == 0 then return 0, "Out of stock" end
-        if used >= limit then return 0, "Restock limit reached" end
-        local count = math.min(stock, limit-used, math.floor((balance-reserve)/price))
-        if count <= 0 then return 0, "Insufficient funds after reserve" end
-        return count, string.format("Cost %.0f %s", count*price, rule.currency)
+        for _,v in ipairs(catalog[shop]) do if v==name then return end end
+        table.insert(catalog[shop],name)
     end
-
-    local page = win:CreatePage("Shops")
-    local sec = page:AddSection("Shop rules")
-    sec:AddLabel("Preview only. No purchases or live stock updates.")
-    local path = joinConfigPath(getConfigFolder(), "shops_"..tostring(LocalPlayer.UserId)..".json")
-    local saved, status = readJson(path)
-    local rules = type(saved.rules)=="table" and saved.rules or {}
-    local category = "Event"
-    sec:AddDropdown("Shop", {"Event","Seeds","Gear","Eggs","Cosmetics"}, category, function(value) category=value end)
-    local event = sec:AddInput("Event shop name", "", nil)
-    local item = sec:AddInput("Item name", "", nil)
-    local currency = sec:AddInput("Currency", "", nil)
-    local limit = sec:AddInput("Limit per restock", "1", nil)
-    local cap = sec:AddInput("Max unit price", "", nil)
-    local reserve = sec:AddInput("Keep at least", "0", nil)
-    local function text(field)
-        return field:Get():match("^%s*(.-)%s*$")
+    for shop,prefs in pairs(data.pickers) do
+        for name in pairs(prefs.custom or {}) do add(shop,name) end
     end
-    local function selection()
-        local name = category=="Event" and text(event) or category
-        if name=="" or text(item)=="" then return end
-        return category.."/"..name.."/"..text(item)
-    end
-    local info = sec:AddLabel("Enter an item and save a rule.")
-    local list = sec:AddLabel("")
-    local names, index = {}, 1
-    local function show()
-        names = {}
-        for key in pairs(rules) do table.insert(names,key) end
-        table.sort(names)
-        if index>#names then index=1 end
-        local key=names[index]
-        list:Set(key and (index.."/"..#names.."  "..key) or "No saved items")
-    end
-    show()
-    sec:AddButton("Next saved item", function() index=index+1 show() end)
-    sec:AddButton("Load displayed item", function()
-        local r=rules[names[index]]
-        if not r then return end
-        if category~=r.category then info:Set("Select shop "..r.category.." first") return end
-        event:Set(r.event)
-        item:Set(r.item)
-        currency:Set(r.currency)
-        limit:Set(r.limit)
-        cap:Set(r.cap)
-        reserve:Set(r.reserve)
-        info:Set("Loaded. Save after editing.")
-    end)
-    local function update(remove)
-        local key=selection()
-        if not key then info:Set("Enter shop and item names") return end
-        if status=="corrupt" then info:Set("Settings unreadable. Save blocked.") return end
-        local previous=rules[key]
-        if remove then
-            if not previous then info:Set("No matching saved rule") return end
-            rules[key]=nil
-        else
-            local r={enabled=true,category=category,event=text(event),item=text(item),
-                currency=text(currency),limit=amount(text(limit)),cap=amount(text(cap)),reserve=amount(text(reserve))}
-            if r.currency=="" or not r.limit or r.limit<1 or not r.cap or r.cap<1 or not r.reserve then
-                info:Set("Set currency, positive limit and cap, and reserve") return
+    -- Preserve V17.14 rules and import their selections once.
+    if not data.pickerImported then
+        for _,r in pairs(data.rules or {}) do
+            local shop=r.category=="Event" and r.event or r.category
+            if shop and r.item then
+                data.pickers[shop]=data.pickers[shop] or {selected={},custom={}}
+                local prefs=data.pickers[shop]
+                prefs.custom[r.item]=true
+                prefs.selected[r.item]=r.enabled~=false
+                add(shop,r.item)
             end
-            rules[key]=r
         end
-        if not saveJson(path,{rules=rules},true) then
-            rules[key]=previous
-            info:Set("Save failed")
+        data.pickerImported=true
+    end
+    local page=win:CreatePage("Shops")
+    local sec=page:AddSection("Shopping • preview")
+    sec:AddLabel("Saved selections only. Prices are examples. No purchases.")
+    local shop, prefs, picker, enable, guard, minimum, loading
+    local message=sec:AddLabel("Choose a shop, then select items.")
+    local function save()
+        if loading then return end
+        if status=="corrupt" then message:Set("Corrupt settings. Saving blocked.") return end
+        local ok=saveJson(path,data,true)
+        message:Set(ok and "Saved for this account" or "Save failed. Changes are local only.")
+    end
+    local function switch(name)
+        loading=true
+        shop=name
+        data.pickers[name]=data.pickers[name] or {selected={},custom={}}
+        prefs=data.pickers[name]
+        if picker then
+            picker:SetOptions(catalog[shop])
+            enable:Set(prefs.enabled==true)
+            guard:Set(prefs.guard==true)
+            minimum:Set(prefs.reserve or "0")
+        end
+        loading=false
+    end
+    switch("Eggs")
+    sec:AddDropdown("Shop",shops,shop,switch)
+    local multi={save=save}
+    function multi.has(name) return prefs.selected[name]==true end
+    function multi.label(name)
+        local detail=(details[shop] or {})[name]
+        return (multi.has(name) and "✓   " or "     ")..name..(detail and "   ·   "..detail.." Sheckles" or "")
+    end
+    function multi.toggle(name) prefs.selected[name]=not multi.has(name) end
+    function multi.summary()
+        local n=0
+        for _,name in ipairs(catalog[shop]) do if multi.has(name) then n=n+1 end end
+        return n.." / "..#catalog[shop].." selected"
+    end
+    picker=sec:AddSearchDropdown("Select items",catalog[shop],"",nil,multi)
+    local function bulk(on)
+        for _,name in ipairs(catalog[shop]) do prefs.selected[name]=on end
+        picker:SetOptions(catalog[shop])
+        save()
+    end
+    sec:AddButton("Select all",function() bulk(true) end)
+    sec:AddButton("Clear",function() bulk(false) end)
+    enable=sec:AddToggle("Enable shop",false,function(v) prefs.enabled=v save() end)
+    guard=sec:AddToggle("Balance guard",false,function(v)
+        prefs.guard=v
+        if minimum then minimum:SetVisible(v) end
+        save()
+    end)
+    minimum=sec:AddInput("Minimum balance","0",function(v)
+        if not v:match("^%d+$") then
+            minimum:Set(prefs.reserve or "0")
+            message:Set("Use whole numbers for the reserve.")
             return
         end
-        info:Set(remove and "Removed" or "Saved for this account")
-        show()
-    end
-    sec:AddButton("Save item",function() update(false) end)
-    sec:AddButton("Remove entered item",function() update(true) end)
-    local demo=page:AddSection("Manual quote • uses saved rule")
-    local stock=demo:AddInput("Stock", "", nil)
-    local price=demo:AddInput("Unit price", "", nil)
-    local balance=demo:AddInput("Currency balance", "", nil)
-    local used=demo:AddInput("Bought this restock", "0", nil)
-    local result=demo:AddLabel("Enter a quote and preview.")
-    demo:AddButton("Preview quantity", function()
-        local r=rules[selection()]
-        if not r then result:Set("Save the selected item first") return end
-        local n,why=plan(r,{available=true, currency=text(currency),price=text(price),
-            stock=text(stock),balance=text(balance),used=text(used)})
-        result:Set("Quantity "..n.."  |  "..why)
+        prefs.reserve=v
+        save()
+    end)
+    minimum:SetVisible(false)
+    local extra=page:AddSection("Missing items • optional")
+    extra:AddNote("For incomplete event and cosmetic lists, add names once, separated by commas.")
+    local custom=extra:AddInput("Names","",nil)
+    extra:AddButton("Add to this shop",function()
+        for raw in custom:Get():gmatch("[^,]+") do
+            local name=raw:match("^%s*(.-)%s*$")
+            if name~="" then add(shop,name) prefs.custom[name]=true end
+        end
+        custom:Set("")
+        picker:SetOptions(catalog[shop])
+        save()
     end)
 end
 
