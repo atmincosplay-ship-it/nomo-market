@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.20 MARKET RELIABILITY"
+local VERSION = "V17.21 MARKET PERFORMANCE"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -1284,15 +1284,14 @@ State.InvalidateListingCache = function()
     State.ListingsCache = nil
     State.LastListingsCacheAt = 0
     State.MyListingsCache = nil
+    State.LastMyListings = nil
     State.LastMyListingsCacheAt = 0
     State.InventoryCache = nil
     State.LastInventoryCacheAt = 0
     State.ClonePanelDirty = true
     State.CloneInventoryDirty = true
     State.LastClonePanelAt = 0
-    if State.RefreshCloneStatus then
-        task.defer(State.RefreshCloneStatus, true)
-    end
+    -- refreshPills consumes both dirty flags once per tick, even during bursts.
 end
 
 local function markPendingList(uuid)
@@ -3073,9 +3072,30 @@ local function isPetFavorite(petData)
     return pd and pd.IsFavorite == true
 end
 
-local function getOwnPetsFromData(force)
+-- Single-item checks still read live data. Preserve the original key for trade locks.
+function State.InventorySlice(inventory, wanted)
+    if not wanted then return inventory end
+    local key = tostring(wanted)
+    if inventory[key] == nil then
+        local numeric = tonumber(key)
+        if not numeric or tostring(numeric) ~= key or inventory[numeric] == nil then return {} end
+        key = numeric
+    end
+    return {[key] = inventory[key]}
+end
+
+function State.PetCount()
+    local data = DataService:GetData()
+    local pets = data and data.PetsData and data.PetsData.PetInventory
+    if not pets or type(pets.Data) ~= "table" then return nil end
+    local count = 0
+    for _ in pairs(pets.Data) do count = count + 1 end
+    return count
+end
+
+local function getOwnPetsFromData(force, wanted)
     local now = os.clock()
-    if not force and type(State.InventoryCache) == "table" and (now - (State.LastInventoryCacheAt or 0)) <= (tonumber(CFG.Performance.InventoryCacheSeconds) or 0.75) then
+    if not wanted and not force and type(State.InventoryCache) == "table" and (now - (State.LastInventoryCacheAt or 0)) <= (tonumber(CFG.Performance.InventoryCacheSeconds) or 0.75) then
         return State.InventoryCache
     end
 
@@ -3100,7 +3120,7 @@ local function getOwnPetsFromData(force)
     local petInv = data.PetsData and data.PetsData.PetInventory and data.PetsData.PetInventory.Data
     if type(petInv) ~= "table" then return out end
 
-    for uuid, petData in pairs(petInv) do
+    for uuid, petData in pairs(State.InventorySlice(petInv, wanted)) do
         local tradeLock = data.TradeData and data.TradeData.TradeLocks and data.TradeData.TradeLocks.Pet and data.TradeData.TradeLocks.Pet[uuid]
         local petType = petData.PetType or petData.Name or "Unknown"
         local pd = petData.PetData or {}
@@ -3127,6 +3147,7 @@ local function getOwnPetsFromData(force)
         })
     end
 
+    if wanted then return out end
     table.sort(out, function(a,b)
         if a.NameNorm ~= b.NameNorm then return a.NameNorm < b.NameNorm end
         return (a.Weight or 999999) < (b.Weight or 999999)
@@ -3241,7 +3262,7 @@ local function findOwnPetByUUID(uuid, force)
     local target = tostring(uuid or "")
     if target == "" then return nil end
 
-    for _, pet in ipairs(getOwnPetsFromData(force)) do
+    for _, pet in ipairs(getOwnPetsFromData(force, target)) do
         if tostring(pet.UUID or "") == target then
             return pet
         end
@@ -6333,10 +6354,8 @@ State.RefreshCloneStatus = function(forceInventory)
     local webhook = CFG.Webhook.Enabled and "ON" or "OFF"
     if forceInventory or State.CloneInventoryDirty or os.clock() - (State.LastCloneInventoryAt or 0) >= 10 then
         State.LastCloneInventoryAt = os.clock()
-        local okPets, pets = pcall(getOwnPetsFromData, forceInventory or State.CloneInventoryDirty)
-        if okPets and type(pets) == "table" then
-            State.CloneInventoryCount = #pets
-        end
+        local okPets, count = pcall(State.PetCount)
+        State.CloneInventoryCount = okPets and count or "?"
         State.CloneInventoryDirty = false
     end
     State.ClonePanelDirty = false
@@ -9729,7 +9748,7 @@ local function getFruitMutationText(itemData)
     return mutation
 end
 
-local function getOwnFruitsFromInventoryData()
+local function getOwnFruitsFromInventoryData(wanted)
     local okData, data = pcall(function() return DataService:GetData() end)
     if not okData or type(data) ~= "table" then
         log("Fruit inventory data failed", tostring(data))
@@ -9747,7 +9766,7 @@ local function getOwnFruitsFromInventoryData()
     local inventory = data.InventoryData
     if type(inventory) ~= "table" then return out end
 
-    for id, item in pairs(inventory) do
+    for id, item in pairs(State.InventorySlice(inventory, wanted)) do
         if type(item) == "table" and tostring(item.ItemType or "") == tostring(CFG.Fruit.ItemType or "Holdable") then
             local itemData = item.ItemData or {}
             local name = itemData.ItemName or itemData.Name
@@ -9773,11 +9792,11 @@ local function getOwnFruitsFromInventoryData()
         end
     end
 
+    if wanted then return out end
     table.sort(out, function(a, b)
         if a.NameNorm ~= b.NameNorm then return a.NameNorm < b.NameNorm end
         return (a.Weight or 999999) < (b.Weight or 999999)
     end)
-    State.FruitInventoryCache = out
     return out
 end
 local function fruitMatchesFilter(fruit, f)
@@ -9936,7 +9955,7 @@ local function listFruit(fruit, price, boothReady, f)
 
     if clampPrice(price) ~= clampPrice(f.Price) then return false, "price changed" end
     local fresh
-    for _, candidate in ipairs(getOwnFruitsFromInventoryData()) do
+    for _, candidate in ipairs(getOwnFruitsFromInventoryData(fruitId)) do
         if candidate.UUID == fruitId then fresh = candidate break end
     end
     if not fresh or fresh.Favorited or fresh.Locked or fresh.AlreadyListed
