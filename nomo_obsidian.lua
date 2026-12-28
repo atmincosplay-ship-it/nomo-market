@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.19 ASCENSION TEST"
+local VERSION = "V17.20 MARKET RELIABILITY"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -1986,21 +1986,6 @@ local function getMyListings(force, includePendingRemoves)
     return out
 end
 
-local function findMyListingByItemAndPrice(itemId, price, force, includePendingRemoves)
-    local targetId = tostring(itemId or "")
-    local targetPrice = clampPrice(price)
-    if targetId == "" or not targetPrice then return nil end
-
-    for _, l in ipairs(getMyListings(force, includePendingRemoves)) do
-        local listedItemId = tostring(l.ItemId or l.ItemID or l.itemId or "")
-        if listedItemId == targetId and clampPrice(l.Price) == targetPrice then
-            return l
-        end
-    end
-
-    return nil
-end
-
 local function findMyListingByItem(itemId, force, includePendingRemoves)
     local targetId = tostring(itemId or "")
     if targetId == "" then return nil end
@@ -3976,8 +3961,54 @@ local function canListNow()
     return true
 end
 
-local function verifyListingAfterList(pet, price, f)
-    if not CFG.Seller.VerifyAfterList then
+function State.MarketSessionReady()
+    return State.IsCurrent() and game:IsLoaded() and LocalPlayer.Parent == Players
+end
+
+-- Reserve the UUID across yielding calls. A transport error may arrive after a
+-- successful write, so reconcile against the booth before allowing another try.
+function State.CreateChecked(kind, item, price, filter, verify)
+    local id = tostring(item.UUID)
+    local amount = clampPrice(price)
+    if id == "" or not amount then return false, "invalid listing" end
+    if State.PendingListUUIDs[id] then return false, "pending" end
+    if not State.MarketSessionReady() then return false, "inactive session" end
+    State.PendingListUUIDs[id] = math.huge
+    State.LastListAt = os.clock()
+    table.insert(State.ListTimes, State.LastListAt)
+    local ok, result = pcall(function()
+        return CreateListing:InvokeServer(kind, id, amount)
+    end)
+    State.InvalidateListingCache()
+    if not State.MarketSessionReady() then
+        markPendingList(id)
+        return false, "inactive session"
+    end
+    if ok and result == false then
+        clearPendingList(id)
+        if (os.clock() - (tonumber(State.LastCreateWaitSignal) or 0)) < 1.5 then
+            registerCreateWait("CreateListing returned false")
+            return false, "server wait"
+        end
+        log("Listing rejected", item.Name, id)
+        return false, "rejected"
+    end
+    local unknown = not ok or result ~= true
+    local checked, verified, info = pcall(verify, item, price, filter, unknown)
+    if not checked or not verified or not State.MarketSessionReady() then
+        State.PendingListUUIDs[id] = os.clock() + math.max(60, tonumber(CFG.Seller.PendingListCooldown) or 0)
+        log("Listing unconfirmed", item.Name, id, tostring(checked and info or verified))
+        return false, "unconfirmed"
+    end
+    if info == "verify off" then markPendingList(id) end
+    State.ListedThisSession = (State.ListedThisSession or 0) + 1
+    registerCreateSuccess()
+    log("Listing", item.Name, amount, info == "verify off" and "accepted" or "verified")
+    return true, info == "verify off" and "accepted" or "verified"
+end
+
+local function verifyListingAfterList(pet, price, f, unknown)
+    if not unknown and not CFG.Seller.VerifyAfterList then
         return true, "verify off"
     end
 
@@ -3988,8 +4019,10 @@ local function verifyListingAfterList(pet, price, f)
 
     for attempt = 1, attempts do
         task.wait(delay)
-        local listing = findMyListingByItemAndPrice(targetId, targetPrice, true, true)
-        if listing then
+        if not State.MarketSessionReady() then return false, "inactive session" end
+        local listing = findMyListingByItem(targetId, true, true)
+        if not State.MarketSessionReady() then return false, "inactive session" end
+        if listing and clampPrice(listing.Price) == targetPrice then
             if type(f) == "table" then
                 local matched = findFilterForListing(listing, {f}, true)
                 if not matched then
@@ -4003,8 +4036,8 @@ local function verifyListingAfterList(pet, price, f)
             return true, listing
         end
 
-        local wrongPrice = findMyListingByItem(targetId, true, true)
-        if wrongPrice then
+        local wrongPrice = listing
+        if wrongPrice and clampPrice(wrongPrice.Price) then
             log("UNSAFE listing wrong price, removing", tostring(wrongPrice.PetType), "expected", tostring(targetPrice), "got", tostring(wrongPrice.Price), "uuid", tostring(wrongPrice.ListingUUID))
             removeListingUUID(wrongPrice.ListingUUID)
             clearPendingList(targetId)
@@ -4021,22 +4054,10 @@ local function listPet(pet, price, boothReady, f)
     end
 
     local petUUID = tostring(pet.UUID)
-    local guardOk, freshPet, guardWhy = validateListCandidate(pet, f, price)
-    if not guardOk then
-        log("Listing blocked by safety", tostring(pet.Name or petUUID), tostring(guardWhy))
-        return false, guardWhy
-    end
-    pet = freshPet or pet
-
     expireMap(State.PendingListUUIDs)
     if State.PendingListUUIDs[petUUID] then
         log("Listing blocked", tostring(pet.Name or petUUID), "already pending")
         return false, "pending"
-    end
-
-    if findMyListingByItemAndPrice(petUUID, price, true, true) then
-        log("Listing skipped", tostring(pet.Name or petUUID), "already listed at price", tostring(price))
-        return false, "already listed"
     end
 
     local sessionOk, sessionWhy = canListSession()
@@ -4049,42 +4070,15 @@ local function listPet(pet, price, boothReady, f)
         return false, "no booth"
     end
 
-    if State.IsCurrent and not State.IsCurrent() then return false, "stale execution" end
-    markPendingList(petUUID)
-    local ok, result = pcall(function()
-        return CreateListing:InvokeServer("Pet", petUUID, clampPrice(price))
-    end)
-    if State.IsCurrent and not State.IsCurrent() then
-        return false, "stale execution"
+    local guardOk, freshPet, guardWhy = validateListCandidate(pet, f, price)
+    if not guardOk then
+        log("Listing blocked by safety", tostring(pet.Name or petUUID), tostring(guardWhy))
+        return false, guardWhy
     end
-    if ok and result ~= false then
-        State.InvalidateListingCache()
-        -- Count the server request for pacing immediately, but only count a
-        -- completed listing/session slot after booth data verifies it.
-        State.LastListAt = os.clock()
-        table.insert(State.ListTimes, State.LastListAt)
+    pet = freshPet or pet
 
-        local verified, verifyInfo = verifyListingAfterList(pet, price, f)
-        if verified then
-            State.ListedThisSession = (State.ListedThisSession or 0) + 1
-            registerCreateSuccess()
-            log("Listed OK + verified", pet.Name, "price", tostring(price), "session", tostring(State.ListedThisSession))
-            return true, "verified"
-        else
-            log("Listed sent but NOT verified", pet.Name, "price", tostring(price), tostring(verifyInfo))
-            return false, "not verified: " .. tostring(verifyInfo or "unknown")
-        end
-    end
-
-    if ok and result == false and (os.clock() - (tonumber(State.LastCreateWaitSignal) or 0)) < 1.5 then
-        registerCreateWait("CreateListing returned false")
-        clearPendingList(petUUID)
-        return false, "server wait"
-    end
-
-    clearPendingList(petUUID)
-    log("Listing failed", pet.Name, tostring(result))
-    return false, result
+    if findMyListingByItem(petUUID, true, true) then return false, "already listed" end
+    return State.CreateChecked("Pet", pet, price, f, verifyListingAfterList)
 end
 
 local function autoList(scan)
@@ -4884,7 +4878,16 @@ local function buyFirstMatch()
             log("Buy blocked: Sniper DryRun true")
             return false
         end
-    local m = State.LastSniperMatches[1] or snipeDryRun()[1]
+    local matches = State.LastSniperMatches
+    if not matches[1] then matches = snipeDryRun() end
+    local m
+    for _, candidate in ipairs(matches) do
+        local id = tostring((candidate.Listing or {}).ListingUUID or "")
+        if id ~= "" and not (State.BuyOutcomes or {})[id] then
+            m = candidate
+            break
+        end
+    end
     if not m then log("No match to buy") return false end
     local firstListing = m.Listing or {}
 
@@ -4917,22 +4920,31 @@ local function buyFirstMatch()
     end
 
     if not l.OwnerPlayer then log("No OwnerPlayer for listing") return false end
+    local id = tostring(l.ListingUUID or "")
+    State.BuyOutcomes = State.BuyOutcomes or {}
+    if id == "" or State.BuyOutcomes[id] or not State.MarketSessionReady() then return false end
+    State.BuyOutcomes[id] = "unconfirmed"
+    State.LastBuyAt = os.clock()
+    table.insert(State.BuyTimes, State.LastBuyAt)
     local ok, a, b = pcall(function()
         return BuyListing:InvokeServer(l.OwnerPlayer, l.ListingUUID)
     end)
-    if ok then
-        State.LastBuyAt = os.clock()
-        table.insert(State.BuyTimes, os.clock())
-        log("Buy sent", l.PetType, l.Price, l.ListingUUID, tostring(a), tostring(b))
-        if a ~= false then
-            State.InvalidateListingCache()
-            State.SnipedThisSession = (State.SnipedThisSession or 0) + 1
-            State.SendSnipeWebhook(m)
-        end
-        return a, b
+    State.InvalidateListingCache()
+    State.LastSniperMatches = {}
+    if not State.MarketSessionReady() then return false end
+    if ok and a == false then
+        State.BuyOutcomes[id] = nil
+        log("Buy rejected", id)
+        return false, b
     end
-        log("Buy failed", tostring(a))
-        return false
+    if not ok or a ~= true then
+        log("Buy unconfirmed, automatic retry blocked for this listing", id)
+        return false, "unconfirmed"
+    end
+    State.BuyOutcomes[id] = "confirmed"
+    State.SnipedThisSession = (State.SnipedThisSession or 0) + 1
+    State.SendSnipeWebhook(m)
+    return true, b
     end)
 
     State.SniperBuyBusy = false
@@ -9883,8 +9895,10 @@ local function verifyFruitListingAfterList(fruit, price, f)
 
     for attempt = 1, attempts do
         task.wait(delay)
-        local listing = findMyListingByItemAndPrice(targetId, targetPrice, true, true)
-        if listing then
+        if not State.MarketSessionReady() then return false, "inactive session" end
+        local listing = findMyListingByItem(targetId, true, true)
+        if not State.MarketSessionReady() then return false, "inactive session" end
+        if listing and clampPrice(listing.Price) == targetPrice then
             local pseudo = listingToPseudoFruit(listing)
             local listingPrice = clampPrice(listing.Price)
             local filterPrice = clampPrice(f and f.Price)
@@ -9898,8 +9912,8 @@ local function verifyFruitListingAfterList(fruit, price, f)
             return true, listing
         end
 
-        local wrongPrice = findMyListingByItem(targetId, true, true)
-        if wrongPrice then
+        local wrongPrice = listing
+        if wrongPrice and clampPrice(wrongPrice.Price) then
             log("UNSAFE fruit listing wrong price, removing", tostring(wrongPrice.PetType), "expected", tostring(targetPrice), "got", tostring(wrongPrice.Price), "uuid", tostring(wrongPrice.ListingUUID))
             removeListingUUID(wrongPrice.ListingUUID)
             clearPendingList(targetId)
@@ -9914,45 +9928,21 @@ local function listFruit(fruit, price, boothReady, f)
     if not fruit or not fruit.UUID then return false, "missing fruit id" end
     local fruitId = tostring(fruit.UUID)
     if not f or fruit.NameNorm ~= f.FruitNorm then return false, "fruit safety mismatch" end
+    expireMap(State.PendingListUUIDs)
     if State.PendingListUUIDs[fruitId] then return false, "pending" end
-    if findMyListingByItemAndPrice(fruitId, price, true, true) then return false, "already listed" end
     local canSession, sessionWhy = canListSession()
     if not canSession then return false, sessionWhy end
     if CFG.Seller.RequireBoothBeforeList and not boothReady and not ensureBoothForListing() then return false, "no booth" end
 
-    if State.IsCurrent and not State.IsCurrent() then return false, "stale execution" end
-    markPendingList(fruitId)
-    local ok, result = pcall(function()
-        return CreateListing:InvokeServer(tostring(CFG.Fruit.ItemType or "Holdable"), fruitId, clampPrice(price))
-    end)
-    if State.IsCurrent and not State.IsCurrent() then
-        return false, "stale execution"
+    if clampPrice(price) ~= clampPrice(f.Price) then return false, "price changed" end
+    local fresh
+    for _, candidate in ipairs(getOwnFruitsFromInventoryData()) do
+        if candidate.UUID == fruitId then fresh = candidate break end
     end
-    if ok and result ~= false then
-        State.InvalidateListingCache()
-        State.LastListAt = os.clock()
-        table.insert(State.ListTimes, State.LastListAt)
-        local verified, verifyInfo = verifyFruitListingAfterList(fruit, price, f)
-        if verified then
-            State.ListedThisSession = (State.ListedThisSession or 0) + 1
-            registerCreateSuccess()
-            log("Fruit listed OK + verified", fruit.Name, "price", tostring(price), "session", tostring(State.ListedThisSession))
-            return true, "verified"
-        else
-            log("Fruit list sent but NOT verified", fruit.Name, "price", tostring(price), tostring(verifyInfo))
-            return false, "not verified: " .. tostring(verifyInfo or "unknown")
-        end
-    end
-
-    if ok and result == false and (os.clock() - (tonumber(State.LastCreateWaitSignal) or 0)) < 1.5 then
-        registerCreateWait("CreateListing returned false")
-        clearPendingList(fruitId)
-        return false, "server wait"
-    end
-
-    clearPendingList(fruitId)
-    log("Fruit listing failed", tostring(fruit.Name), tostring(result))
-    return false, result
+    if not fresh or fresh.Favorited or fresh.Locked or fresh.AlreadyListed
+        or not fruitMatchesFilter(fresh, f) then return false, "fruit inventory changed" end
+    if findMyListingByItem(fruitId, true, true) then return false, "already listed" end
+    return State.CreateChecked(tostring(CFG.Fruit.ItemType or "Holdable"), fresh, price, f, verifyFruitListingAfterList)
 end
 
 local function autoListFruits(scan)
