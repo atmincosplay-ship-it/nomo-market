@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.22 SELLER DIAGNOSTICS"
+local VERSION = "V17.23 SESSION SALES"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -998,6 +998,7 @@ State.LoadRuntimeSettings = function()
         if type(data.Webhook.SoldUrl) == "string" then CFG.Webhook.SoldUrl = data.Webhook.SoldUrl end
         if type(data.Webhook.IconUrl) == "string" then CFG.Webhook.IconUrl = data.Webhook.IconUrl end
         if type(data.Webhook.DeviceName) == "string" then CFG.Webhook.DeviceName = data.Webhook.DeviceName end
+        CFG.Webhook.HourlySummary = data.Webhook.HourlySummary == true
         if data.Webhook.PetSold ~= nil then CFG.Webhook.PetSold = data.Webhook.PetSold == true end
         if data.Webhook.SuccessfulSnipe ~= nil then CFG.Webhook.SuccessfulSnipe = data.Webhook.SuccessfulSnipe == true end
     end
@@ -1070,6 +1071,7 @@ State.SaveRuntimeSettings = function()
             SoldUrl = tostring(CFG.Webhook.SoldUrl or ""),
             IconUrl = tostring(CFG.Webhook.IconUrl or ""),
             DeviceName = tostring(CFG.Webhook.DeviceName or ""),
+            HourlySummary = CFG.Webhook.HourlySummary == true,
             PetSold = CFG.Webhook.PetSold == true,
             SuccessfulSnipe = CFG.Webhook.SuccessfulSnipe == true,
         },
@@ -3104,7 +3106,7 @@ local function getOwnPetsFromData(force, wanted)
     end)
     if not ok or type(data) ~= "table" then
         log("DataService:GetData failed", tostring(data))
-        return {}
+        return {}, true
     end
 
     local listed = {}
@@ -3118,7 +3120,7 @@ local function getOwnPetsFromData(force, wanted)
 
     local out = {}
     local petInv = data.PetsData and data.PetsData.PetInventory and data.PetsData.PetInventory.Data
-    if type(petInv) ~= "table" then return out end
+    if type(petInv) ~= "table" then return out, true end
 
     for uuid, petData in pairs(State.InventorySlice(petInv, wanted)) do
         local tradeLock = data.TradeData and data.TradeData.TradeLocks and data.TradeData.TradeLocks.Pet and data.TradeData.TradeLocks.Pet[uuid]
@@ -3683,6 +3685,88 @@ State.FindHistorySaleForListing = function(oldListing)
     return nil
 end
 
+State.Sales = {seen={}, sold=0, net=0, unknown=0, started=os.time(), stock={}}
+
+function State.RecordSale(listing)
+    local sales = State.Sales
+    local id = tostring(listing.ListingUUID or "")
+    local status = string.lower(tostring(listing.Status or ""))
+    local history = listing.History or {}
+    if type(history.status) == "string" then status = history.status:lower() end
+    if status ~= "success" and status ~= "successful" and status ~= "completed" and status ~= "sold" then
+        return false
+    end
+    local stamp = listing.FinishTime
+    if stamp and stamp > 1e12 then stamp = stamp / 1000 end
+    if id == "" or sales.seen[id] or (stamp and stamp > 1e9 and stamp < sales.started) then return false end
+    sales.seen[id] = true
+    sales.sold = sales.sold + 1
+    local net = tonumber(history.netPrice or history.NetPrice)
+    if net and net >= 0 and net < math.huge then
+        sales.net = sales.net + net
+    else
+        sales.unknown = sales.unknown + 1
+    end
+    return true
+end
+
+function State.SalesLine()
+    local s = State.Sales
+    local suffix = s.unknown > 0 and (" • " .. s.unknown .. " payouts unknown") or ""
+    return s.sold .. " sold • " .. s.net .. " net tokens" .. suffix
+end
+
+function State.CheckStock(kind, scan)
+    local stock = State.Sales.stock
+    local row = stock[kind] or {empty=0}
+    stock[kind] = row
+    row.at = os.clock()
+    row.count = #scan.Candidates
+    local cap = tonumber(CFG.Seller.BoothCap) or 50
+    local blocked = scan.Unavailable or #scan.Filters == 0 or (cap > 0 and scan.Listed >= cap)
+    for _, skipped in ipairs(scan.Skipped) do
+        local why = skipped.Reason or ""
+        if why:find("cap", 1, true) or why:find("price", 1, true) or why == "booth full" then
+            blocked = true
+            break
+        end
+    end
+    row.empty = not blocked and row.count == 0 and row.empty + 1 or 0
+    row.unavailable = scan.Unavailable
+    if row.empty == 2 then log("Restock check", kind, "no eligible items in two scans") end
+end
+
+function State.StockLine(kind)
+    if not CFG.Seller.Enabled or not CFG.Seller.AutoList or CFG.Seller.PreviewOnly
+        or (kind == "fruit" and not (CFG.Fruit.Enabled and CFG.Fruit.AutoList)) then
+        State.Sales.stock[kind] = nil
+        return "Off", false
+    end
+    local row = State.Sales.stock[kind]
+    if not row or row.unavailable then return "Unknown", false end
+    if os.clock() - row.at > math.max(120, 3 * (tonumber(CFG.Seller.ScanInterval) or 15)) then
+        row.empty = 0
+        return "Stale", false
+    end
+    if row.empty >= 2 then return "Check restock", true end
+    return row.count .. " eligible", false
+end
+
+function State.SummaryTick()
+    local s = State.Sales
+    local hook = CFG.Webhook
+    if hook.Enabled ~= true or hook.HourlySummary ~= true then s.due = nil return end
+    local now = os.clock()
+    s.due = s.due or now + 3600
+    if now < s.due then return end
+    s.due = now + 3600
+    local text = State.SalesLine() .. "\nLast scan • Pets " .. State.StockLine("pet")
+        .. " • Fruit " .. State.StockLine("fruit")
+    local sent = State.WebhookPost({embeds={{title="Market session • " .. LocalPlayer.Name,
+        description=text}}}, "sold")
+    if not sent then log("Hourly summary skipped", "Check the booth sale webhook URL") end
+end
+
 State.ConnectBoothHistory = function()
     if State.BoothHistoryConnected then return end
     local AddToHistory = BoothRemotes:FindFirstChild("AddToHistory")
@@ -3693,6 +3777,7 @@ State.ConnectBoothHistory = function()
         if not listing then return end
         local buyer = type(history.buyer) == "table" and history.buyer or {}
         local buyerName = tostring(buyer.username or "")
+        State.RecordSale(listing)
         local sent = State.SendSoldWebhook(listing, {User = buyerName, Source = "history"})
         local historyId = tostring(listing.ListingUUID or listing.ItemId or "")
         if historyId ~= "" then State.PendingSoldConfirmations[historyId] = nil end
@@ -3842,7 +3927,7 @@ local function countMyGoodListingsByFilter(filters, myListings)
 end
 
 local function buildCandidates()
-    local pets = getOwnPetsFromData()
+    local pets, unavailable = getOwnPetsFromData()
     local filters = getFilters()
     local counts, chosenName, chosenFilter = {}, {}, {}
     local myListings = getMyListings(false)
@@ -3900,7 +3985,7 @@ local function buildCandidates()
         if reason then table.insert(skipped, {Pet = pet, Reason = reason}) end
     end
 
-    local scan = {Pets = pets, Filters = filters, Candidates = candidates, Skipped = skipped}
+    local scan = {Pets = pets, Filters = filters, Candidates = candidates, Skipped = skipped, Listed = currentBoothListings, Unavailable = unavailable}
     State.LastScan = scan
     return scan
 end
@@ -4167,6 +4252,7 @@ local function autoList(scan)
     reportNoListingCandidates(scan)
     -- V17.5: no candidate means there is nothing to list, so do not perform
     -- any booth ownership/network check on this tick.
+    State.CheckStock("pet", scan)
     State.SellerScan("pet", scan)
     if #scan.Candidates == 0 then return end
 
@@ -6766,6 +6852,8 @@ State.SetBootStatus("seller ui")
 State.SellerPage = win:CreatePage("Seller")
 State.SellerCtrl = State.SellerPage:AddSection("Seller Control")
 State.SellerCtrl.Frame.LayoutOrder = 30
+State.Sales.label = State.SellerCtrl:AddLabel("Session sales")
+State.Sales.stockLabel = State.SellerCtrl:AddLabel("Checking stock")
 State.SellerHealth.pet.label = State.SellerCtrl:AddLabel("Pets • Waiting")
 State.SellerHealth.fruit.label = State.SellerCtrl:AddLabel("Fruit • Waiting")
 State.SellerFilterRow = State.SellerPage:AddRow()
@@ -9124,6 +9212,12 @@ State.WebhookSec:AddToggle("Successful Snipes", CFG.Webhook.SuccessfulSnipe ~= f
     State.SaveRuntimeSettings()
 end)
 
+State.WebhookSec:AddToggle("Hourly Market Summary", CFG.Webhook.HourlySummary == true, function(v)
+    CFG.Webhook.HourlySummary = v
+    State.Sales.due = nil
+    State.SaveRuntimeSettings()
+end)
+
 State.WebhookSec:AddToggle("Booth Sales", CFG.Webhook.PetSold ~= false, function(v)
     CFG.Webhook.PetSold = v
     State.SaveRuntimeSettings()
@@ -9815,7 +9909,7 @@ local function getOwnFruitsFromInventoryData(wanted)
     local okData, data = pcall(function() return DataService:GetData() end)
     if not okData or type(data) ~= "table" then
         log("Fruit inventory data failed", tostring(data))
-        return {}
+        return {}, true
     end
 
     local listed = {}
@@ -9827,7 +9921,7 @@ local function getOwnFruitsFromInventoryData(wanted)
 
     local out = {}
     local inventory = data.InventoryData
-    if type(inventory) ~= "table" then return out end
+    if type(inventory) ~= "table" then return out, true end
 
     for id, item in pairs(State.InventorySlice(inventory, wanted)) do
         if type(item) == "table" and tostring(item.ItemType or "") == tostring(CFG.Fruit.ItemType or "Holdable") then
@@ -9915,7 +10009,7 @@ local function countMyGoodFruitListingsByFilter(filters, myListings)
 end
 
 local function buildFruitCandidates()
-    local fruits = getOwnFruitsFromInventoryData()
+    local fruits, unavailable = getOwnFruitsFromInventoryData()
     local filters = getFruitFilters()
     local myListings = getMyListings(false)
     local alreadyListedByFilter = countMyGoodFruitListingsByFilter(filters, myListings)
@@ -9935,7 +10029,7 @@ local function buildFruitCandidates()
         else
             for _, f in ipairs(filters) do
                 local ok, why = fruitMatchesFilter(fruit, f)
-                if ok then matched = f; break end
+                if ok then matched, reason = f, nil; break end
                 reason = why or "no filter"
             end
             if not matched then reason = "no filter" end
@@ -9965,7 +10059,7 @@ local function buildFruitCandidates()
         if reason then table.insert(skipped, {Fruit = fruit, Reason = reason}) end
     end
 
-    State.LastFruitScan = {Fruits = fruits, Filters = filters, Candidates = candidates, Skipped = skipped}
+    State.LastFruitScan = {Fruits = fruits, Filters = filters, Candidates = candidates, Skipped = skipped, Listed = currentBoothListings, Unavailable = unavailable}
     return State.LastFruitScan
 end
 
@@ -10030,6 +10124,7 @@ end
 local function autoListFruits(scan)
     if not CFG.Fruit.Enabled or not CFG.Fruit.AutoList or CFG.Seller.PreviewOnly or not CFG.Seller.AutoList then return end
     scan = scan or buildFruitCandidates()
+    State.CheckStock("fruit", scan)
     State.SellerScan("fruit", scan)
     if #scan.Filters == 0 or #scan.Candidates == 0 then return end
     local boothReady = ensureBoothForListing()
@@ -10310,6 +10405,13 @@ task.spawn(function()
         elseif not State.SellerHealth.tick then
             State.SellerHealth.tick = os.clock()
         end
+        State.Sales.label:Set(State.SalesLine())
+        local pets, lowPet = State.StockLine("pet")
+        local fruits, lowFruit = State.StockLine("fruit")
+        State.Sales.stockLabel:Set("Last scan • Pets " .. pets .. " • Fruit " .. fruits,
+            (lowPet or lowFruit) and T.Red or T.Sub)
+        local okSummary, err = pcall(State.SummaryTick)
+        if not okSummary then dlog("Summary error", tostring(err)) end
         for _, kind in ipairs({"pet","fruit"}) do
             local row = State.SellerHealth[kind]
             local message, warning = State.SellerReport(kind)
