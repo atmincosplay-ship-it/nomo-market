@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.21 MARKET PERFORMANCE"
+local VERSION = "V17.22 SELLER DIAGNOSTICS"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -4102,6 +4102,64 @@ local function listPet(pet, price, boothReady, f)
     return State.CreateChecked("Pet", pet, price, f, verifyListingAfterList)
 end
 
+-- Passive monitoring only. Never release a booth lock or replay a request.
+State.SellerHealth = {pet={}, fruit={}}
+
+function State.SellerStep(kind, message, grace)
+    local row = State.SellerHealth[kind]
+    row.message = message
+    row.deadline = os.clock() + 120 + (tonumber(grace) or 0)
+    State.SellerHealth.active = kind
+end
+
+function State.SellerScan(kind, scan)
+    local row = State.SellerHealth[kind]
+    if #scan.Candidates > 0 then
+        State.SellerStep(kind, "Checking booth")
+        return
+    end
+    row.failures = 0
+    local idle = "No eligible items"
+    if #scan.Filters == 0 then idle = "No filters"
+    elseif #(scan.Pets or scan.Fruits or {}) == 0 then idle = "No inventory data or items"
+    elseif #(State.LastMyListings or {}) >= (tonumber(CFG.Seller.BoothCap) or 50)
+        and (tonumber(CFG.Seller.BoothCap) or 50) > 0 then idle = "Booth full" end
+    State.SellerStep(kind, idle)
+end
+
+function State.SellerResult(kind, name, ok, reason)
+    local row = State.SellerHealth[kind]
+    local waiting = reason == "pending" or reason == "server wait" or reason == "booth full"
+        or reason == "already listed"
+    if ok then
+        row.failures = 0
+    elseif not waiting then
+        row.failures = (row.failures or 0) + 1
+        row.lastFailure = tostring(reason) .. " • " .. tostring(name)
+        log("Seller", kind, tostring(name), tostring(reason), "failures", row.failures)
+    end
+    State.SellerStep(kind, tostring(reason or "unknown result") .. " • " .. tostring(name), CFG.Seller.ListCooldown)
+end
+
+function State.SellerReport(kind)
+    local health = State.SellerHealth
+    local row = health[kind]
+    if not CFG.Seller.Enabled or not CFG.Seller.AutoList then return "Off", false end
+    if CFG.Seller.PreviewOnly then return "Preview", false end
+    if kind == "fruit" and not (CFG.Fruit.Enabled and CFG.Fruit.AutoList) then return "Off", false end
+    local now = os.clock()
+    if health.active == kind and now >= row.deadline then
+        return "Stalled • " .. row.message, true
+    end
+    if not health.active and health.tick and now-health.tick > 120 + (tonumber(CFG.Seller.ScanInterval) or 15) then
+        return "Scan overdue", true
+    end
+    if (row.failures or 0) >= 3 then
+        return tostring(row.failures) .. " failures • " .. row.lastFailure, true
+    end
+    return row.message or "Waiting for scan", false
+end
+
 local function autoList(scan)
     if CFG.Seller.PreviewOnly or not CFG.Seller.AutoList then return end
 
@@ -4109,10 +4167,11 @@ local function autoList(scan)
     reportNoListingCandidates(scan)
     -- V17.5: no candidate means there is nothing to list, so do not perform
     -- any booth ownership/network check on this tick.
+    State.SellerScan("pet", scan)
     if #scan.Candidates == 0 then return end
 
     local boothReady = ensureBoothForListing()
-    if not boothReady then
+    if not boothReady then State.SellerStep("pet", "No booth")
         log("AutoList blocked", "no booth")
         return
     end
@@ -4121,20 +4180,22 @@ local function autoList(scan)
     while i <= #scan.Candidates and (not State.IsCurrent or State.IsCurrent()) do
         local c = scan.Candidates[i]
         local serverWait = createWaitRemaining()
-        if serverWait > 0 then
+        if serverWait > 0 then State.SellerStep("pet", "Server wait", serverWait)
             task.wait(math.min(serverWait, 1))
             continue
         end
 
         local can, why = canListNow()
-        if not can then
+        if not can then State.SellerStep("pet", why)
             if os.clock() - (State.LastAutoListWaitLogAt or 0) >= 10 then
                 State.LastAutoListWaitLogAt = os.clock()
                 log("AutoList waiting", tostring(why))
             end
             break
         end
+        State.SellerStep("pet", "Listing " .. tostring(c.Pet.Name))
         local ok, whyList = listPet(c.Pet, c.Filter.Price, true, c.Filter)
+        State.SellerResult("pet", c.Pet.Name, ok, whyList)
         if ok then
             i += 1
         elseif whyList == "server wait" then
@@ -6705,6 +6766,8 @@ State.SetBootStatus("seller ui")
 State.SellerPage = win:CreatePage("Seller")
 State.SellerCtrl = State.SellerPage:AddSection("Seller Control")
 State.SellerCtrl.Frame.LayoutOrder = 30
+State.SellerHealth.pet.label = State.SellerCtrl:AddLabel("Pets • Waiting")
+State.SellerHealth.fruit.label = State.SellerCtrl:AddLabel("Fruit • Waiting")
 State.SellerFilterRow = State.SellerPage:AddRow()
 State.SellerFilterRow.LayoutOrder = 10
 State.SellerFilterSec = State.SellerPage:AddSectionInRow(State.SellerFilterRow, "Filter Builder", 0.5)
@@ -9967,18 +10030,33 @@ end
 local function autoListFruits(scan)
     if not CFG.Fruit.Enabled or not CFG.Fruit.AutoList or CFG.Seller.PreviewOnly or not CFG.Seller.AutoList then return end
     scan = scan or buildFruitCandidates()
+    State.SellerScan("fruit", scan)
     if #scan.Filters == 0 or #scan.Candidates == 0 then return end
     local boothReady = ensureBoothForListing()
-    if not boothReady then log("Fruit AutoList blocked", "no booth") return end
+    if not boothReady then
+        State.SellerStep("fruit", "No booth")
+        log("Fruit AutoList blocked", "no booth")
+        return
+    end
 
     local i = 1
     while i <= #scan.Candidates and (not State.IsCurrent or State.IsCurrent()) do
         local c = scan.Candidates[i]
         local serverWait = createWaitRemaining()
-        if serverWait > 0 then task.wait(math.min(serverWait, 1)); continue end
+        if serverWait > 0 then
+            State.SellerStep("fruit", "Server wait", serverWait)
+            task.wait(math.min(serverWait, 1))
+            continue
+        end
         local can, why = canListNow()
-        if not can then dlog("fruit list wait", why); break end
+        if not can then
+            State.SellerStep("fruit", why)
+            dlog("fruit list wait", why)
+            break
+        end
+        State.SellerStep("fruit", "Listing " .. tostring(c.Fruit.Name))
         local ok, whyList = listFruit(c.Fruit, c.Filter.Price, true, c.Filter)
+        State.SellerResult("fruit", c.Fruit.Name, ok, whyList)
         if ok then i += 1 elseif whyList == "server wait" then task.wait(math.min(math.max(createWaitRemaining(), 0.15), 1)) else i += 1 end
         local waitTime = tonumber(CFG.Seller.ListCooldown) or 0
         if waitTime > 0 then task.wait(waitTime) else task.wait() end
@@ -10225,6 +10303,23 @@ State.MaybeAutoRemoteRefresh = function(now)
 end
 
 --// Main background loops
+task.spawn(function()
+    while State.IsCurrent() do
+        if not CFG.Seller.Enabled or not CFG.Seller.AutoList or CFG.Seller.PreviewOnly then
+            State.SellerHealth.tick = nil
+        elseif not State.SellerHealth.tick then
+            State.SellerHealth.tick = os.clock()
+        end
+        for _, kind in ipairs({"pet","fruit"}) do
+            local row = State.SellerHealth[kind]
+            local message, warning = State.SellerReport(kind)
+            if warning and not row.warning then log("Seller warning", kind, message) end
+            row.warning = warning
+            row.label:Set((kind == "pet" and "Pets • " or "Fruit • ") .. message, warning and T.Red or T.Sub)
+        end
+        task.wait(5)
+    end
+end)
 State.SetBootStatus("automation loop")
 State.BootComplete = true
 win.Pills.Status:Set("Ready", T.Green)
@@ -10280,22 +10375,35 @@ task.spawn(function()
                 local locked, heldBy = State.BeginBoothMutation(owner)
                 if not locked then
                     State.AutoSellerWorkerRunning = false
+                    State.SellerStep("pet", "Waiting for booth lock")
+                    State.SellerStep("fruit", "Waiting for booth lock")
+                    State.SellerHealth.active = nil
                     dlog("Seller scan deferred", "booth mutation busy", tostring(heldBy or "unknown"))
                     return
                 end
                 local okWorker, workerErr = pcall(function()
                     if State.IsCurrent and not State.IsCurrent() then return end
+                    State.SellerStep("pet", "Scanning inventory")
                     local scan = buildCandidates()
                     autoList(scan)
                     if State.IsCurrent and not State.IsCurrent() then return end
-                    if State.AutoListFruits then
+                    if State.AutoListFruits and CFG.Fruit.Enabled and CFG.Fruit.AutoList then
+                        State.SellerStep("fruit", "Scanning inventory")
                         local okFruit, fruitErr = pcall(State.AutoListFruits)
-                        if not okFruit then log("Fruit scan error", tostring(fruitErr)) end
+                        if not okFruit then
+                            State.SellerResult("fruit", "scan", false, "Scan error")
+                            log("Fruit scan error", tostring(fruitErr))
+                        end
                     end
                 end)
                 State.EndBoothMutation(owner)
                 State.AutoSellerWorkerRunning = false
-                if not okWorker then log("Seller scan error", tostring(workerErr)) end
+                if not okWorker then
+                    State.SellerResult("pet", "scan", false, "Scan error")
+                    log("Seller scan error", tostring(workerErr))
+                end
+                State.SellerHealth.active = nil
+                State.SellerHealth.tick = os.clock()
             end)
         end
 
