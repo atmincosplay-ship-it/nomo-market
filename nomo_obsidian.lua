@@ -4,7 +4,7 @@
 --// Seller focused. Live market automation by default.
 --//====================================================--
 
-local VERSION = "V17.23 SESSION SALES"
+local VERSION = "V17.25 PERFORMANCE"
 print("[NOMO] Booting " .. VERSION)
 
 --//====================================================--
@@ -158,7 +158,14 @@ CFG.Performance.InventoryCacheSeconds = tonumber(CFG.Performance.InventoryCacheS
 if CFG.Performance.InventoryCacheSeconds < 2 then CFG.Performance.InventoryCacheSeconds = 2 end
 CFG.Performance.BoothChoiceCacheSeconds = tonumber(CFG.Performance.BoothChoiceCacheSeconds) or 1
 if CFG.Performance.BoothChoiceCacheSeconds < 0.25 then CFG.Performance.BoothChoiceCacheSeconds = 0.25 end
+-- ===== PERFORMANCE PROFILES (V17.25) =====
+-- Keep the supported full/compact UI path: the old NoUI stub is incomplete.
 CFG.Performance.NoUI = false
+CFG.Performance.Profile = tostring(getgenv().nomo_market_performance or CFG.Performance.Profile or "Balanced")
+if CFG.Performance.Profile ~= "Normal" and CFG.Performance.Profile ~= "Ultra" then
+    CFG.Performance.Profile = "Balanced"
+end
+-- ===== END V17.25 =====
 CFG.Performance.FpsLimit = tonumber(getgenv().fps_limit) or tonumber(CFG.Performance.FpsLimit) or 0
 CFG.Performance.FpsLimitSet = getgenv().fps_limit ~= nil or CFG.Performance.FpsLimitSet == true
 CFG.Performance.RemovePlants = CFG.Performance.RemovePlants == true or getgenv().remove_plants == true
@@ -512,13 +519,14 @@ local function log(...)
         print("[NOMO V3]", table.concat(parts, " "))
     end
     table.insert(State.Logs, 1, text)
+    State.PerfLogRevision = (State.PerfLogRevision or 0) + 1 -- V17.25
     while #State.Logs > 50 do table.remove(State.Logs) end
     State.ActivityLogDirty = true
     if State.RefreshActivityLog and not State.ActivityLogRefreshQueued then
         State.ActivityLogRefreshQueued = true
         task.delay(1, function()
             State.ActivityLogRefreshQueued = false
-            if State.RefreshActivityLog then
+            if State.RefreshActivityLog and State.IsCurrent() then
                 State.RefreshActivityLog()
             end
         end)
@@ -954,6 +962,43 @@ State.ConsumeFindSellerLanding = function()
     return data
 end
 
+-- ===== PERFORMANCE SCHEDULER (V17.25) =====
+State.PerformanceProfiles = {
+    Normal = {pill=1, clone=2, mini=10, dashboard=10, booth=1, count=10, shopIdle=5, sellerIdle=1, monitor=5},
+    Balanced = {pill=3, clone=5, mini=10, dashboard=15, booth=10, count=30, shopIdle=30, sellerIdle=5, monitor=10},
+    Ultra = {pill=5, clone=10, mini=15, dashboard=30, booth=15, count=45, shopIdle=45, sellerIdle=10, monitor=15},
+}
+State.PerfPolicy = function()
+    return State.PerformanceProfiles[CFG.Performance.Profile] or State.PerformanceProfiles.Balanced
+end
+State.PerfSamples = {}
+State.PerfRecord = function(name, started)
+    local ms = math.max(0, (os.clock() - started) * 1000)
+    local row = State.PerfSamples[name]
+    if not row then row = {avg=ms, last=ms, peak=ms, calls=0}; State.PerfSamples[name] = row end
+    row.avg = row.avg * 0.8 + ms * 0.2
+    row.last = ms
+    row.peak = math.max(row.peak, ms)
+    row.calls = row.calls + 1
+end
+State.PerfSellerInterval = function()
+    local base = tonumber(CFG.Seller.ScanInterval) or 1
+    if State.PerfSellerIdle and CFG.Performance.Profile ~= "Normal" then
+        return math.max(base, State.PerfPolicy().sellerIdle)
+    end
+    return base
+end
+State.PerfSetProfile = function(profile)
+    if not State.PerformanceProfiles[profile] then return false end
+    CFG.Performance.Profile = profile
+    State.UiRefreshDirty = true
+    State.ClonePanelDirty = true
+    State.PerfSellerIdle = false
+    State.PerfBoothAt = nil
+    return true
+end
+-- ===== END V17.25 =====
+
 State.LoadRuntimeSettings = function()
     local data, settingsReadSource = readJson(State.GetSettingsPath())
     local defaultsVersion = "v17_1_webhook_default_on"
@@ -1001,6 +1046,9 @@ State.LoadRuntimeSettings = function()
         CFG.Webhook.HourlySummary = data.Webhook.HourlySummary == true
         if data.Webhook.PetSold ~= nil then CFG.Webhook.PetSold = data.Webhook.PetSold == true end
         if data.Webhook.SuccessfulSnipe ~= nil then CFG.Webhook.SuccessfulSnipe = data.Webhook.SuccessfulSnipe == true end
+    end
+    if type(data.Performance) == "table" and getgenv().nomo_market_performance == nil then
+        State.PerfSetProfile(data.Performance.Profile)
     end
     if type(data.UI) == "table" then
         if data.UI.AutoMinimized ~= nil then CFG.UI.AutoMinimized = data.UI.AutoMinimized == true end
@@ -1075,6 +1123,7 @@ State.SaveRuntimeSettings = function()
             PetSold = CFG.Webhook.PetSold == true,
             SuccessfulSnipe = CFG.Webhook.SuccessfulSnipe == true,
         },
+        Performance = {Profile = CFG.Performance.Profile}, -- V17.25
         UI = {
             AutoMinimized = CFG.UI.AutoMinimized == true,
             CompactBoothData = CFG.UI.CompactBoothData ~= false,
@@ -1253,9 +1302,11 @@ local function fetchBoothData(force)
         return State.BoothDataCache
     end
 
+    local perfStarted = os.clock()
     local ok, data = pcall(function()
         return BoothReceiver:GetDataAsync()
     end)
+    State.PerfRecord("Booth fetch", perfStarted)
 
     if not ok or type(data) ~= "table" then
         log("Booth GetDataAsync failed", tostring(data))
@@ -1283,6 +1334,8 @@ local function expireMap(map)
 end
 
 State.InvalidateListingCache = function()
+    State.PerfSellerIdle = false -- V17.25: resume normal scan timing after listing changes.
+    State.PerfBoothAt = nil
     State.ListingsCache = nil
     State.LastListingsCacheAt = 0
     State.MyListingsCache = nil
@@ -3927,6 +3980,7 @@ local function countMyGoodListingsByFilter(filters, myListings)
 end
 
 local function buildCandidates()
+    local perfStarted = os.clock()
     local pets, unavailable = getOwnPetsFromData()
     local filters = getFilters()
     local counts, chosenName, chosenFilter = {}, {}, {}
@@ -3987,6 +4041,7 @@ local function buildCandidates()
 
     local scan = {Pets = pets, Filters = filters, Candidates = candidates, Skipped = skipped, Listed = currentBoothListings, Unavailable = unavailable}
     State.LastScan = scan
+    State.PerfRecord("Pet scan", perfStarted)
     return scan
 end
 
@@ -5533,6 +5588,9 @@ function Library:CreateWindow(cfg)
 		clonePanel.Visible = v
 		State.UiMinimized = v == true
 		State.UiRefreshDirty = true
+        if not v and State.PerfActivePage == "Settings" and State.RefreshActivityLog then
+            State.RefreshActivityLog(true)
+        end
 	end
 
     winBtn("–", -66, function()
@@ -5680,6 +5738,9 @@ function Library:CreateWindow(cfg)
 	local pages = {}
 
 	local function selectPage(name)
+        State.PerfActivePage = name
+        State.UiRefreshDirty = true
+        if name == "Settings" and State.RefreshActivityLog then State.RefreshActivityLog(true) end
 		for n, p in pairs(pages) do
 			p.frame.Visible = (n == name)
 			p.btn.BackgroundColor3 = (n == name) and T.AccentSoft or T.Sidebar
@@ -6158,8 +6219,9 @@ function Library:CreateWindow(cfg)
                 }, card)
                 return {
                     Set = function(_, value, col)
-                        lbl.Text = tostring(value or "")
-                        if col then lbl.TextColor3 = col end
+                        local newText = tostring(value or "")
+                        if lbl.Text ~= newText then lbl.Text = newText end
+                        if col and lbl.TextColor3 ~= col then lbl.TextColor3 = col end
                     end,
                     Label = lbl,
                 }
@@ -6393,7 +6455,7 @@ win = (CFG.Performance.NoUI and State.CreateHeadlessWindow() or Library:CreateWi
     PlanText = "PRIVATE DATA CORE",
     VersionText = VERSION,
     MiniText = "NOMO",
-    AutoMinimized = CFG.UI.AutoMinimized == true,
+    AutoMinimized = CFG.UI.AutoMinimized == true or CFG.Performance.Profile == "Ultra",
 
     -- bottom-left: avoids the game's top and center UI.
     MiniPosition = UDim2.new(0, 12, 1, -210),
@@ -6478,15 +6540,59 @@ end
 
 local refreshSellerLog
 
+-- ===== PERFORMANCE MONITOR AND DISPLAY CACHE (V17.25) =====
+State.PerfBoothStatus = function()
+    local now = os.clock()
+    if State.PerfBoothAt and now - State.PerfBoothAt < State.PerfPolicy().booth then
+        return State.PerfBoothText or "..."
+    end
+    local ok, best, status = pcall(findBestBooth)
+    local text = ok and (status or (best and best.Status))
+    if not text then text = State.LastBooth and State.LastBooth.Status or "..." end
+    State.PerfBoothText, State.PerfBoothAt = text, now
+    return text
+end
+State.PerfFrameCount, State.PerfFrameTime = 0, 0
+do
+    local ok, run = pcall(function() return game:GetService("RunService") end)
+    if ok and run then
+        State.Connect(run.Heartbeat, function(dt)
+            State.PerfFrameCount = State.PerfFrameCount + 1
+            State.PerfFrameTime = State.PerfFrameTime + dt
+        end)
+    end
+end
+State.PerfDisplay = function()
+    local now = os.clock()
+    if not State.PerfUpdatedAt or now - State.PerfUpdatedAt >= State.PerfPolicy().monitor then
+        State.PerfUpdatedAt = now
+        if State.PerfFrameTime > 0 then
+            State.PerfFPS = State.PerfFrameCount / State.PerfFrameTime
+        end
+        State.PerfFrameCount, State.PerfFrameTime = 0, 0
+        local okRam, ram = pcall(function() return game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+        local okPing, ping = pcall(function() return LocalPlayer:GetNetworkPing() * 1000 end)
+        State.PerfRAM = okRam and type(ram) == "number" and ram or nil
+        State.PerfPing = okPing and type(ping) == "number" and ping or nil
+    end
+    local function fmt(n) return type(n) == "number" and string.format("%.0f", n) or "--" end
+    local stats = "FPS~ " .. fmt(State.PerfFPS) .. " | RAM " .. fmt(State.PerfRAM) .. " MB | Ping~ " .. fmt(State.PerfPing) .. " ms"
+    if State.PerfMonitorLabel and not State.UiMinimized and State.PerfActivePage == "Settings" then State.PerfMonitorLabel:Set(stats, T.Text) end
+    if State.PerfTimingLabel and not State.UiMinimized and State.PerfActivePage == "Settings" then
+        local values = {}
+        for _, name in ipairs({"Pet scan", "Fruit scan", "Booth fetch", "UI refresh"}) do
+            local row = State.PerfSamples[name]
+            table.insert(values, name .. ": " .. (row and string.format("%.1f ms (%d calls)", row.avg, row.calls) or "--"))
+        end
+        State.PerfTimingLabel:Set(table.concat(values, "\n"), T.Sub)
+    end
+    return stats
+end
+-- ===== END V17.25 =====
+
 State.RefreshCloneStatus = function(forceInventory)
     if not win.CloneStatusText then return end
-    local boothText = "..."
-    local okBooth, best = pcall(findBestBooth)
-    if okBooth and best then
-        boothText = best.Status or "No Booth"
-    elseif State.LastBooth and State.LastBooth.Status then
-        boothText = State.LastBooth.Status
-    end
+    local boothText = State.PerfBoothStatus()
     local listings = State.LastMyListings
     if type(listings) ~= "table" then
         local okListings, listingResult = pcall(getMyListings)
@@ -6499,7 +6605,7 @@ State.RefreshCloneStatus = function(forceInventory)
     local seller = CFG.Seller.AutoList and "ON" or (CFG.Seller.PreviewOnly and "PREVIEW" or "OFF")
     local sniper = CFG.Sniper.Enabled and (CFG.Sniper.DryRun and "DRY" or "ON") or "OFF"
     local webhook = CFG.Webhook.Enabled and "ON" or "OFF"
-    if forceInventory or State.CloneInventoryDirty or os.clock() - (State.LastCloneInventoryAt or 0) >= 10 then
+    if forceInventory or State.CloneInventoryDirty or os.clock() - (State.LastCloneInventoryAt or 0) >= State.PerfPolicy().count then
         State.LastCloneInventoryAt = os.clock()
         local okPets, count = pcall(State.PetCount)
         State.CloneInventoryCount = okPets and count or "?"
@@ -6529,11 +6635,7 @@ State.RefreshCloneStatus = function(forceInventory)
         miniRow("Session", session, T.Accent),
     }, "\n")
     if win.CloneFooterText then
-        win.CloneFooterText.Text = ('<font color="#%s">FPS</font> --   |   <font color="#%s">RAM</font> --   |   <font color="#%s">Ping</font> --'):format(
-            T.Sub:ToHex(),
-            T.Sub:ToHex(),
-            T.Sub:ToHex()
-        )
+        win.CloneFooterText.Text = State.PerfDisplay()
     end
 end
 
@@ -6554,7 +6656,9 @@ State.RefreshDashboard = function()
         State.DashFruitStatusLabel:Set(text, color)
     end
 
-    if State.DashLog then
+    if State.DashLog and (not State.PerfActivePage or State.PerfActivePage == "Dashboard")
+        and State.PerfDashboardLogRevision ~= (State.PerfLogRevision or 0) then
+        State.PerfDashboardLogRevision = State.PerfLogRevision or 0
         State.DashLog:Clear()
         for i = 1, math.min(5, #State.Logs) do
             State.DashLog:AddRich(formatEventLine(State.Logs[i]))
@@ -6564,13 +6668,7 @@ State.RefreshDashboard = function()
         local session = math.floor(os.clock())
         local mins = math.floor(session / 60)
         local secs = session % 60
-        local boothText = "..."
-        local okBooth, best = pcall(findBestBooth)
-        if okBooth and best then
-            boothText = best.Status or "No Booth"
-        elseif State.LastBooth and State.LastBooth.Status then
-            boothText = State.LastBooth.Status
-        end
+        local boothText = State.PerfBoothStatus()
         win.RuntimeFooterText.Text = ('<font color="#%s">Session:</font> <font color="#%s">%dm %02ds</font>   |   <font color="#%s">Seller:</font> <font color="#%s">%s/%s</font>   |   <font color="#%s">Sniper:</font> <font color="#%s">%s/%s</font>   |   <font color="#%s">Booth:</font> <font color="#%s">%s</font>   |   <font color="#%s">Pets:</font> <font color="#%s">%s</font>'):format(
             T.Sub:ToHex(),
             T.Accent:ToHex(),
@@ -6597,25 +6695,22 @@ end
 local function refreshPills()
     local now = os.clock()
     local minimized = State.UiMinimized == true
-    local pillInterval = minimized and 10 or 1
-    local cloneInterval = minimized and 10 or 2
-    local dashboardInterval = minimized and 30 or 10
+    local perfStarted = os.clock()
+    local policy = State.PerfPolicy()
+    local pillInterval = minimized and policy.mini or policy.pill
+    local cloneInterval = minimized and policy.mini or policy.clone
+    local dashboardInterval = policy.dashboard
 
     if State.UiRefreshDirty or now - (State.LastPillRefreshAt or 0) >= pillInterval then
         State.LastPillRefreshAt = now
-        local boothText = "..."
-        local okBooth, best = pcall(findBestBooth)
-        if okBooth and best then
-            boothText = best.Status or "No Booth"
-        elseif State.LastBooth and State.LastBooth.Status then
-            boothText = State.LastBooth.Status
-        end
+        local boothText = State.PerfBoothStatus()
         if not minimized or State.UiRefreshDirty then
             win.Pills.Booth:Set(boothText, boothText == "MINE" and T.Green or (boothText == "FREE" and T.Yellow or T.Sub))
             local okBalance, balance = pcall(getTokenBalance)
             win.Pills.Balance:Set(commaNumber(okBalance and balance or 0), T.Green)
         end
         State.UpdatePerfStats()
+        if not minimized then State.PerfDisplay() end
     end
 
     if State.ClonePanelDirty or now - (State.LastClonePanelAt or 0) >= cloneInterval then
@@ -6637,6 +6732,7 @@ local function refreshPills()
     end
 
     State.UiRefreshDirty = false
+    State.PerfRecord("UI refresh", perfStarted)
 end
 
 
@@ -8943,6 +9039,55 @@ function State.AscensionDelta(before,after)
     return string.format("Garden Coins %+.0f   ·   Sheckles %+.0f",gain,-spent)
 end
 
+-- ===== TRADE WORLD ASCENSION SUPPORT CHECK (V17.24) =====
+-- Read-only: no remote calls, GUI opening, confirmation, purchase or teleport.
+function State.AscensionSupport(raw, placeId, playerGui)
+    raw = type(raw) == "table" and raw or {}
+    local r = type(raw.RebirthData) == "table" and raw.RebirthData or {}
+    local n = tonumber(r.TotalRebirths)
+    if not n or n < 0 or n >= math.huge or n % 1 ~= 0 then n = nil end
+    local _, _, balances = State.CurrencyRows(raw)
+    local function show(value)
+        return value ~= nil and tostring(value) or "Not reported"
+    end
+    local lines = {
+        "Place ID: " .. tostring(placeId),
+        "Ascensions: " .. show(n),
+        "Lifetime coins: " .. show(n and n * 10),
+        "Garden Coins: " .. show(balances["Garden Coins"]),
+        "Sheckles: " .. show(balances["Sheckles"]),
+        "Last ascension: " .. show(tonumber(r.LastRebirthTime)),
+    }
+    if not playerGui then
+        lines[#lines + 1] = "PlayerGui unavailable. Try after loading."
+    else
+        local found = playerGui:FindFirstChild("RebirthConfirmation")
+        lines[#lines + 1] = "RebirthConfirmation: " ..
+            (found and (found:IsA("ScreenGui") and "ScreenGui found" or "Unexpected GUI class") or "Not found")
+        local candidates = {}
+        for _, gui in ipairs(playerGui:GetChildren()) do
+            if gui:IsA("ScreenGui") then
+                local name = gui.Name
+                local key = name:lower():gsub("[%s_%-]", "")
+                if key:find("rebirth", 1, true) or key:find("ascen", 1, true)
+                    or key:find("gardencoin", 1, true) or key:find("shop", 1, true) then
+                    if #name <= 100 and not name:find("[%c]") then
+                        candidates[#candidates + 1] = name .. (gui.Enabled and " [open]" or " [closed]")
+                    end
+                end
+            end
+        end
+        table.sort(candidates)
+        lines[#lines + 1] = "Relevant game screens:"
+        for i = 1, math.min(#candidates, 25) do lines[#lines + 1] = "  " .. candidates[i] end
+        if #candidates == 0 then lines[#lines + 1] = "  None found" end
+        if #candidates > 25 then lines[#lines + 1] = "  Additional screens omitted" end
+    end
+    lines[#lines + 1] = "GUI presence and balances do not confirm server support."
+    return table.concat(lines, "\n")
+end
+-- ===== END V17.24 =====
+
 function State.BuildAscension(page)
     local sec=page:AddSection("Garden Ascension")
     sec:AddNote("Review the price and cooldown in the game. Only Confirm spends Sheckles.")
@@ -8996,6 +9141,30 @@ function State.BuildAscension(page)
         end)
     end)
     sec:AddButton("Check balance changes",check)
+    -- ===== ASCENSION DIAGNOSTIC UI (V17.24) =====
+    local diagnostic = sec:AddLabel("Trade World support: not checked.")
+    if diagnostic.Label then
+        diagnostic.Label.TextWrapped = true
+        diagnostic.Label.TextTruncate = Enum.TextTruncate.None
+        diagnostic.Label.AutomaticSize = Enum.AutomaticSize.Y
+    end
+    local checking = false
+    sec:AddButton("Check Trade World support", function()
+        if checking then return end
+        checking = true
+        diagnostic:Set("Reading current game screens and balances…")
+        task.spawn(function()
+            local ok, result = pcall(function()
+                local raw = DataService:GetData()
+                return State.AscensionSupport(raw, game.PlaceId,
+                    LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+            end)
+            checking = false
+            if not State.Running then return end
+            diagnostic:Set(ok and result or "Read failed. Retry after loading.")
+        end)
+    end, "outline")
+    -- ===== END V17.24 =====
     check()
 end
 
@@ -9088,7 +9257,8 @@ function State.BuildShopPreview()
     State.RefreshShopStatus=function(request)
         local active=false
         for _,p in pairs(data.pickers) do if p.enabled then active=true break end end
-        if (active or request or data.showBalances~=false) and os.clock()-lastRead>=5 then
+        local interval = active and 5 or State.PerfPolicy().shopIdle
+        if request or ((active or data.showBalances~=false) and os.clock()-lastRead>=interval) then
             lastRead=os.clock()
             local ok,current=pcall(function() return DataService:GetData() end)
             current=ok and type(current)=="table" and current or {}
@@ -9106,10 +9276,11 @@ function State.BuildShopPreview()
         if hud then
             local rows=data.showShopStatus~=false and State.ShopLines(shops,data.pickers,snapshot) or {}
             if data.showBalances~=false then table.insert(rows,1,summary) end
-            hud.Visible=#rows>0
-            hud.Size=UDim2.new(0.78,0,0,18*#rows+6)
-            hud.Text=table.concat(rows,"\n")
-            hud.TextColor3=T.Text
+            local visible, size, text = #rows>0, UDim2.new(0.78,0,0,18*#rows+6), table.concat(rows,"\n")
+            if hud.Visible ~= visible then hud.Visible=visible end
+            if hud.Size ~= size then hud.Size=size end
+            if hud.Text ~= text then hud.Text=text end
+            if hud.TextColor3 ~= T.Text then hud.TextColor3=T.Text end
         end
         local detail,color=State.ShopStatus(prefs,snapshot[shop])
         if #catalog[shop]==0 then detail="Catalog unavailable" end
@@ -9408,12 +9579,33 @@ State.SettingActionSec:AddButton("Stop Script", function()
     State.Stop("settings stop")
 end, "outline")
 
+-- ===== PERFORMANCE SETTINGS (V17.25) =====
+State.PerfSection = State.SettingsPage:AddSection("Performance")
+State.PerfSection:AddDropdown("Profile", {"Normal", "Balanced", "Ultra"}, CFG.Performance.Profile, function(v)
+    if State.PerfSetProfile(v) then
+        State.SaveRuntimeSettings()
+        if v == "Ultra" and win.SetMinimized then win.SetMinimized(true) end
+        log("Performance profile", v)
+    end
+end)
+State.PerfSection:AddLabel("Ultra: compact view on startup; tap NOMO to reopen.", T.Sub)
+State.PerfMonitorLabel = State.PerfSection:AddLabel("Waiting for measurement…", T.Text)
+State.PerfTimingLabel = State.PerfSection:AddLabel("Timing: waiting for measurement…", T.Sub)
+if State.PerfTimingLabel.Label then
+    State.PerfTimingLabel.Label.TextWrapped = true
+    State.PerfTimingLabel.Label.TextTruncate = Enum.TextTruncate.None
+    State.PerfTimingLabel.Label.AutomaticSize = Enum.AutomaticSize.Y
+end
+State.PerfSection:AddLabel("FPS~ = heartbeat rate estimate; timings include data waits.", T.Sub)
+-- ===== END V17.25 =====
 State.ActivitySec = State.SettingsPage:AddSection("Activity Log")
 State.ActivityLog = State.ActivitySec:AddLog(170)
 
 State.RefreshActivityLog = function(force)
     if not State.ActivityLog then return end
     local now = os.clock()
+    if not force and CFG.Performance.Profile ~= "Normal" and
+        (State.UiMinimized or State.PerfActivePage ~= "Settings") then return end
     if not force and not State.ActivityLogDirty then return end
     if not force and now - (State.LastActivityLogRefreshAt or 0) < 0.75 then return end
     State.LastActivityLogRefreshAt = now
@@ -10009,6 +10201,7 @@ local function countMyGoodFruitListingsByFilter(filters, myListings)
 end
 
 local function buildFruitCandidates()
+    local perfStarted = os.clock()
     local fruits, unavailable = getOwnFruitsFromInventoryData()
     local filters = getFruitFilters()
     local myListings = getMyListings(false)
@@ -10060,6 +10253,7 @@ local function buildFruitCandidates()
     end
 
     State.LastFruitScan = {Fruits = fruits, Filters = filters, Candidates = candidates, Skipped = skipped, Listed = currentBoothListings, Unavailable = unavailable}
+    State.PerfRecord("Fruit scan", perfStarted)
     return State.LastFruitScan
 end
 
@@ -10465,7 +10659,7 @@ task.spawn(function()
 
         if CFG.Seller.Enabled and CFG.Seller.AutoList
             and not State.AutoSellerWorkerRunning
-            and now - State.LastSellerScanAt >= (tonumber(CFG.Seller.ScanInterval) or 15)
+            and now - State.LastSellerScanAt >= State.PerfSellerInterval()
         then
             State.LastSellerScanAt = now
             State.AutoSellerWorkerRunning = true
@@ -10487,20 +10681,29 @@ task.spawn(function()
                     if State.IsCurrent and not State.IsCurrent() then return end
                     State.SellerStep("pet", "Scanning inventory")
                     local scan = buildCandidates()
+                    State.PerfSellerIdle = false
                     autoList(scan)
                     if State.IsCurrent and not State.IsCurrent() then return end
+                    local fruitIdle = not (CFG.Fruit.Enabled and CFG.Fruit.AutoList)
                     if State.AutoListFruits and CFG.Fruit.Enabled and CFG.Fruit.AutoList then
                         State.SellerStep("fruit", "Scanning inventory")
+                        local priorFruitScan = State.LastFruitScan
                         local okFruit, fruitErr = pcall(State.AutoListFruits)
                         if not okFruit then
                             State.SellerResult("fruit", "scan", false, "Scan error")
                             log("Fruit scan error", tostring(fruitErr))
+                        else
+                            local fresh = State.LastFruitScan
+                            fruitIdle = fresh ~= priorFruitScan and type(fresh) == "table"
+                                and not fresh.Unavailable and #fresh.Candidates == 0
                         end
                     end
+                    State.PerfSellerIdle = not scan.Unavailable and #scan.Candidates == 0 and fruitIdle
                 end)
                 State.EndBoothMutation(owner)
                 State.AutoSellerWorkerRunning = false
                 if not okWorker then
+                    State.PerfSellerIdle = false
                     State.SellerResult("pet", "scan", false, "Scan error")
                     log("Seller scan error", tostring(workerErr))
                 end
